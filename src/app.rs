@@ -7854,6 +7854,9 @@ fn apply_command(store: &StateStore, id: &str, state_lock: &change::StateLock) -
         &scan,
         Some(&record.input["reuse_identity"]),
     )?;
+    if shared_adoption {
+        shared_adoption::validate_live_consumers(&prepared, &scan)?;
+    }
     if !shared_adoption {
         validate_governance_fingerprint_completeness(&prepared, &scan)?;
     }

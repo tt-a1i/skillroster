@@ -530,3 +530,84 @@ fn shared_adoption_cli_previews_without_changing_agent_files() {
     assert!(f.shared.join("alpha/SKILL.md").is_file());
     assert_eq!(link(&f.home.join(".codex/skills")), f.shared);
 }
+
+#[test]
+fn adoption_rejects_new_consumers_in_supported_agent_roots() {
+    for root in [
+        ".codex/skills",
+        ".agents/skills",
+        ".claude/skills",
+        ".pi/agent/skills",
+        ".config/opencode/skills",
+        ".hermes/skills",
+        ".cursor/skills",
+        ".gemini/skills",
+        ".copilot/skills",
+    ] {
+        let f = Fixture::new();
+        let plan = f.plan();
+        let directory = f.home.join(root);
+        fs::create_dir_all(&directory).unwrap();
+        let consumer = directory.join("new-consumer");
+        symlink(f.shared.join("alpha"), &consumer).unwrap();
+        let out = f.run(
+            &["apply", plan["result"]["plan_id"].as_str().unwrap()],
+            None,
+        );
+        assert!(
+            !out.status.success(),
+            "{root}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(f.shared.join("alpha/SKILL.md").exists(), "{root}");
+        assert_eq!(link(&consumer), f.shared.join("alpha"));
+    }
+}
+
+#[test]
+fn adoption_rejects_new_file_and_subdirectory_dependencies() {
+    for relative in ["alpha/SKILL.md", "alpha/references"] {
+        let f = Fixture::new();
+        let plan = f.plan();
+        let consumer = f.home.join(".claude/skills/new-dependency");
+        symlink(f.shared.join(relative), &consumer).unwrap();
+        let out = f.run(
+            &["apply", plan["result"]["plan_id"].as_str().unwrap()],
+            None,
+        );
+        assert!(
+            !out.status.success(),
+            "{relative}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(f.shared.join("alpha/SKILL.md").exists());
+        assert_eq!(link(&consumer), f.shared.join(relative));
+    }
+}
+
+#[test]
+fn adoption_rejects_new_dependency_inside_independent_root_alias() {
+    let f = Fixture::new();
+    let root = f.home.join(".cursor/skills");
+    let independent = f.temp.path().join("independent");
+    fs::create_dir_all(&independent).unwrap();
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    symlink(&independent, &root).unwrap();
+    let plan = f.plan();
+    symlink(
+        f.shared.join("alpha/references"),
+        independent.join("dependency"),
+    )
+    .unwrap();
+    let out = f.run(
+        &["apply", plan["result"]["plan_id"].as_str().unwrap()],
+        None,
+    );
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(f.shared.join("alpha/SKILL.md").exists());
+    assert_eq!(link(&root), independent);
+}
