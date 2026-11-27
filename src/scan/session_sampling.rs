@@ -89,42 +89,15 @@ pub(super) fn read_windows(
 
 /// Cheap candidate selection never creates Evidence. Escaped Unicode is kept
 /// because a JSON escape can hide an otherwise exact Skill reference.
-pub(super) fn has_usage_candidate(line: &[u8], _names: Option<&aho_corasick::AhoCorasick>) -> bool {
+pub(super) fn has_usage_candidate(line: &[u8], names: Option<&aho_corasick::AhoCorasick>) -> bool {
     static MARKERS: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
-    static EVENTS: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
     let markers = MARKERS.get_or_init(|| {
         aho_corasick::AhoCorasickBuilder::new()
             .ascii_case_insensitive(true)
             .build(["skill", "\\u"])
             .expect("fixed patterns")
     });
-    let events = EVENTS.get_or_init(|| {
-        aho_corasick::AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
-            .build([
-                "toolcall",
-                "tool_use",
-                "function_call",
-                "custom_tool_call",
-                "loaded_skill",
-                "applied_skill",
-                "invoked_skill",
-                "outcome_skill",
-                "selected_skill",
-                "matched_skill",
-                "load_skill",
-                "invoke_skill",
-                "apply_skill",
-                "skill_outcome",
-                "match_skill",
-                "\"read\"",
-                "\"read_file\"",
-                "\"load\"",
-                "\"open\"",
-            ])
-            .expect("fixed patterns")
-    });
-    markers.is_match(line) && events.is_match(line)
+    markers.is_match(line) || names.is_some_and(|names| names.is_match(line))
 }
 
 /// Copy at most the remaining inspected lines plus one boundary record. The
@@ -239,17 +212,32 @@ mod tests {
     }
 
     #[test]
-    fn native_tool_formats_survive_prefilter_but_plain_catalogs_do_not() {
+    fn parser_supported_events_survive_prefilter() {
+        use crate::harness::{AgentKind, session_record_observations};
         for line in [
             r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd: 'cat /skills/research/SKILL.md'})"}}"#,
             r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"/skills/research/SKILL.md"}}]}}"#,
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Skill","input":{"skill":"research"}}]}}"#,
+            r#"{"type":"message","role":"user","text":"Please read /skills/research/SKILL.md"}"#,
+            r#"{"loaded_\u0073kill":"research"}"#,
+            r#"{"type":"tool_use","name":"\u0053kill","input":{"skill":"research"}}"#,
+            r#"{"type":"function","function":{"name":"skill","arguments":{"skill":"research"}}}"#,
+            r#"{"type":"file_read","path":"/skills/research/SKILL.md"}"#,
         ] {
-            assert!(has_usage_candidate(line.as_bytes(), None));
+            assert!(
+                !session_record_observations(AgentKind::Codex, line).is_empty(),
+                "{line}"
+            );
+            assert!(has_usage_candidate(line.as_bytes(), None), "{line}");
         }
+        let names = aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(["research"])
+            .unwrap();
+        assert!(has_usage_candidate(br#"{"text":"RESEARCH"}"#, Some(&names)));
         assert!(!has_usage_candidate(
-            br#"{"type":"message","role":"user","text":"Please read /skills/research/SKILL.md"}"#,
-            None
+            br#"{"text":"unrelated"}"#,
+            Some(&names)
         ));
     }
 }

@@ -3,7 +3,7 @@ pub(crate) use freshness::filesystem_fingerprint;
 
 use crate::harness::{
     AgentKind, SessionSignal, SkillDiscoverySemantics, known_agent_roots,
-    session_record_observations,
+    session_value_observations,
 };
 #[cfg(test)]
 use crate::package_fingerprint::MAX_SKILL_PACKAGE_BYTES;
@@ -3496,7 +3496,9 @@ fn scan_sessions(agent: AgentKind, roots: &[PathBuf], result: &mut ScanResult) {
                 / files.len().saturating_sub(index).max(1) as u64;
             let mut extraction_remaining = parse_limit / 2;
             let mut records = Vec::new();
-            let remaining_jsonl_lines = MAX_SESSION_LINES_PER_AGENT.saturating_sub(lines_observed);
+            let remaining_jsonl_lines = MAX_SESSION_LINES_PER_AGENT.saturating_sub(lines_observed)
+                / files.len().saturating_sub(index).max(1);
+            let file_lines_start = lines_observed;
             for sample in samples {
                 if !is_json && records.len() > remaining_jsonl_lines {
                     break;
@@ -3553,16 +3555,20 @@ fn scan_sessions(agent: AgentKind, roots: &[PathBuf], result: &mut ScanResult) {
                 records.append(&mut chunk_records);
             }
             for (line, physical_lines) in records {
-                if lines_observed.saturating_add(physical_lines) > MAX_SESSION_LINES_PER_AGENT {
+                if lines_observed
+                    .saturating_sub(file_lines_start)
+                    .saturating_add(physical_lines)
+                    > remaining_jsonl_lines
+                {
                     file_partially_observed = true;
                     coverage.truncated = true;
                     record_session_limitation(
                         &mut limitations,
                         SessionCoverageLimitationCode::SampledLineLimit,
-                        SessionCoverageScope::Agent,
+                        SessionCoverageScope::File,
                         SessionCoverageCountKind::Exact,
-                        Some(lines_observed as u64),
-                        Some(MAX_SESSION_LINES_PER_AGENT as u64),
+                        Some(lines_observed.saturating_sub(file_lines_start) as u64),
+                        Some(remaining_jsonl_lines as u64),
                         SessionCoverageLimitationSource::SessionSampling,
                     );
                     break;
@@ -3609,16 +3615,16 @@ fn scan_sessions(agent: AgentKind, roots: &[PathBuf], result: &mut ScanResult) {
                 }
                 parsed_bytes += line.len() as u64;
                 file_parse_bytes += line.len() as u64;
-                let line = match std::str::from_utf8(&line) {
-                    Ok(line) if serde_json::from_str::<serde_json::Value>(line).is_ok() => line,
-                    _ => {
+                let value = match serde_json::from_slice::<serde_json::Value>(&line) {
+                    Ok(value) => value,
+                    Err(_) => {
                         file_parse_failed = true;
                         continue;
                     }
                 };
-                let record_timestamp = session_record_timestamp(agent, line);
+                let record_timestamp = session_value_timestamp(agent, &value);
                 let record_month = record_timestamp.and_then(month_start_unix);
-                let observations = session_record_observations(agent, line);
+                let observations = session_value_observations(agent, &value);
                 if !observations.is_empty() {
                     let mut seen_event_skill_stages = BTreeSet::new();
                     for observation in observations {
@@ -3680,7 +3686,7 @@ fn scan_sessions(agent: AgentKind, roots: &[PathBuf], result: &mut ScanResult) {
                     }
                     continue;
                 }
-                let lower = line.to_ascii_lowercase();
+                let lower = String::from_utf8_lossy(&line).to_ascii_lowercase();
                 let Some(matcher) = &matcher else { continue };
                 for matched in matcher.find_iter(&lower) {
                     let (skill_id, _) = &skill_lookup[matched.pattern().as_usize()];
@@ -4036,8 +4042,13 @@ fn update_window(first: &mut Option<u64>, last: &mut Option<u64>, timestamp: Opt
     *last = Some(last.map_or(timestamp, |current| current.max(timestamp)));
 }
 
+#[cfg(test)]
 fn session_record_timestamp(agent: AgentKind, record: &str) -> Option<u64> {
     let value = serde_json::from_str::<serde_json::Value>(record).ok()?;
+    session_value_timestamp(agent, &value)
+}
+
+fn session_value_timestamp(agent: AgentKind, value: &serde_json::Value) -> Option<u64> {
     let mut timestamps = BTreeSet::new();
     for field in ["timestamp", "created_at", "createdAt"] {
         if let Some(timestamp) = value.get(field).and_then(timestamp_value_unix) {
@@ -6539,6 +6550,48 @@ enabled = true
     }
 
     #[test]
+    fn line_budget_reaches_later_sessions() {
+        let home = temp_directory("session-fair-lines");
+        let skill = home.join(".codex/skills/research");
+        let sessions = home.join(".codex/sessions");
+        fs::create_dir_all(&skill).unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: research\n---\n").unwrap();
+        fs::write(
+            sessions.join("later.jsonl"),
+            "{\"loaded_skill\":\"research\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("large.jsonl"),
+            "\n".repeat(MAX_SESSION_LINES_PER_AGENT + 1),
+        )
+        .unwrap();
+        let result = scan(&ScanOptions::for_home(&home)).unwrap();
+        assert!(
+            result
+                .usage
+                .iter()
+                .any(|usage| usage.agent == AgentKind::Codex && usage.stage == UsageStage::Loaded)
+        );
+        let coverage = result
+            .coverage
+            .iter()
+            .find(|item| item.agent == AgentKind::Codex)
+            .unwrap();
+        assert!(!coverage.denominator_is_reliable());
+        assert!(
+            coverage
+                .limitations
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|fact| fact.code == SessionCoverageLimitationCode::SampledLineLimit)
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn session_parse_failures_block_coverage_without_creating_usage() {
         for (extension, content, expected_loaded, expected_failed_files) in [
             ("jsonl", b"{invalid research\n".to_vec(), 0, 1),
@@ -7169,7 +7222,7 @@ enabled = true
 
         assert!(line.contains(r"C:\\Users\\tester"));
         assert!(
-            session_record_observations(AgentKind::Codex, &line)
+            crate::harness::session_record_observations(AgentKind::Codex, &line)
                 .iter()
                 .any(|observation| observation.signal == SessionSignal::Loaded)
         );

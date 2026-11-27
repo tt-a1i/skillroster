@@ -123,9 +123,13 @@ pub fn session_record_observations(agent: AgentKind, record: &str) -> Vec<Sessio
     let Ok(value) = serde_json::from_str::<Value>(record) else {
         return Vec::new();
     };
+    session_value_observations(agent, &value)
+}
+
+pub fn session_value_observations(agent: AgentKind, value: &Value) -> Vec<SessionObservation> {
     let mut observations = Vec::new();
     let mut next_event_index = 0;
-    collect_observations(agent, &value, &mut next_event_index, &mut observations);
+    collect_observations(agent, value, &mut next_event_index, &mut observations);
     observations
 }
 
