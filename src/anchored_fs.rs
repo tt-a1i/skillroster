@@ -887,7 +887,6 @@ impl<'a> AnchoredFs<'a> {
         options
             .read(true)
             .write(true)
-            .create(true)
             ._cap_fs_ext_follow(cap_primitives::fs::FollowSymlinks::No);
         #[cfg(unix)]
         {
@@ -895,15 +894,25 @@ impl<'a> AnchoredFs<'a> {
 
             options.mode(0o600);
         }
-        let file = anchor.dir.open_with(&relative, &options)?;
-        #[cfg(unix)]
-        {
-            use cap_std::fs::PermissionsExt as _;
-
-            file.set_permissions(Permissions::from_mode(0o600))?;
-        }
+        let file = match anchor.dir.open_with(&relative, &options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut create = options.clone();
+                create.create_new(true);
+                match anchor.dir.open_with(&relative, &create) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        anchor.dir.open_with(&relative, &options)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let file = file.into_std();
+        crate::state_security::secure_opened_file(&file)?;
         self.sync_parent(anchor, &relative)?;
-        Ok(file.into_std())
+        Ok(file)
     }
 
     pub(crate) fn read_directory_names(&self, path: &Path) -> io::Result<Vec<OsString>> {

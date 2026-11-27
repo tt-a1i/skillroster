@@ -50,8 +50,7 @@ mod usage_storage;
 use roster_guidance::{finding_roster_planning, finding_roster_planning_decision};
 use usage_storage::restore_inferred_exposure_ids;
 
-pub(crate) use inspection::run_mcp_find_process;
-use inspection::scan_command;
+use inspection::{cached_report, scan_command};
 
 use content_choice::{
     add_declared_content_resolution, bind_content_choices, declared_content_choice,
@@ -91,20 +90,16 @@ pub struct Output {
 
 pub fn run(cli: Cli) -> Result<Output> {
     let action_context = ActionContext::from_cli(&cli)?;
-    run_with_context(cli, &action_context, false)
+    run_with_context(cli, &action_context)
 }
 
 pub fn run_process(cli: Cli) -> Result<(ActionContext, Result<Output>)> {
     let action_context = ActionContext::from_process(&cli)?;
-    let output = run_with_context(cli, &action_context, false);
+    let output = run_with_context(cli, &action_context);
     Ok((action_context, output))
 }
 
-fn run_with_context(
-    cli: Cli,
-    action_context: &ActionContext,
-    refresh_find: bool,
-) -> Result<Output> {
+fn run_with_context(cli: Cli, action_context: &ActionContext) -> Result<Output> {
     if matches!(cli.command, Some(Command::Init(_))) {
         interactive::require_terminal(cli.json).map_err(error::before_mutation)?;
     }
@@ -149,10 +144,23 @@ fn run_with_context(
             });
         }
     }
+    if matches!(cli.command, Some(Command::Check | Command::Find(_))) {
+        let find = match &cli.command {
+            Some(Command::Find(args)) => Some(args),
+            _ => None,
+        };
+        return inspection::read_command(
+            action_context,
+            &home,
+            &state_dir,
+            &cli.roots,
+            &cli.source_roots,
+            find,
+        );
+    }
     // Shared guards let Agent read/analysis commands run concurrently while
     // still excluding lifecycle deletion and filesystem mutations on Windows.
-    let state_lock = if refresh_find || command_requires_exclusive_state_lock(cli.command.as_ref())
-    {
+    let state_lock = if command_requires_exclusive_state_lock(cli.command.as_ref()) {
         change::StateLock::acquire_exclusive(&state_dir)?
     } else {
         let shared = change::StateLock::acquire_shared(&state_dir)?;
@@ -167,7 +175,22 @@ fn run_with_context(
     state_security::secure_state_layout(&state_dir)
         .with_context(|| format!("cannot secure state layout {}", state_dir.display()))?;
 
-    let (command, mut result, warnings, mut actions) = match cli.command {
+    let needs_session_evidence = match cli.command.as_ref() {
+        Some(Command::Report(args)) => args.finding.is_none(),
+        Some(Command::Plan(args)) => args.show.is_none(),
+        _ => false,
+    };
+    if needs_session_evidence && store.latest_sampling_deferred()? {
+        scan_command(
+            &store,
+            &home,
+            &state_dir,
+            parse_explicit_roots(&cli.roots)?,
+            parse_source_roots(&cli.source_roots)?,
+            true,
+        )?;
+    }
+    let (command, result, warnings, actions) = match cli.command {
         None => {
             let readiness = readiness_decision(&store, &state_dir)?;
             let actions = readiness.actions.clone();
@@ -313,16 +336,7 @@ fn run_with_context(
                 )
             }
         },
-        Some(Command::Check) => {
-            let (result, warnings, actions) = inspection::check_command(
-                &store,
-                &home,
-                &state_dir,
-                &cli.roots,
-                &cli.source_roots,
-            )?;
-            ("check", result, warnings, actions)
-        }
+        Some(Command::Check | Command::Find(_)) => unreachable!("handled by read_command"),
         Some(Command::Init(args)) => {
             let (result, actions) = interactive::init_command(
                 &store,
@@ -372,18 +386,6 @@ fn run_with_context(
             let result = report_command(&store, &state_dir, request)?;
             let actions = report_actions(&result, request);
             ("report", result, vec![], actions)
-        }
-        Some(Command::Find(args)) => {
-            let (result, warnings, actions) = inspection::find_with_snapshot(
-                &store,
-                &home,
-                &state_dir,
-                &cli.roots,
-                &cli.source_roots,
-                &args,
-                refresh_find,
-            )?;
-            ("find", result, warnings, actions)
         }
         Some(Command::Plan(args)) => {
             let showing_detail = args.show.is_some();
@@ -611,8 +613,26 @@ fn run_with_context(
         }
     };
 
+    command_output(
+        action_context,
+        &state_dir,
+        command,
+        result,
+        warnings,
+        actions,
+    )
+}
+
+fn command_output(
+    action_context: &ActionContext,
+    state_dir: &Path,
+    command: &str,
+    mut result: Value,
+    warnings: Vec<String>,
+    mut actions: Vec<SuggestedAction>,
+) -> Result<Output> {
     action_context.apply_result(command, &mut result);
-    state_security::secure_state_layout(&state_dir)
+    state_security::secure_state_layout(state_dir)
         .with_context(|| format!("cannot secure state layout {}", state_dir.display()))?;
     action_context.apply(&mut actions);
     if matches!(command, "home" | "status") {
@@ -677,13 +697,7 @@ fn owned_source_confirmation_temp_name(name: &std::ffi::OsStr) -> bool {
 
 fn command_requires_exclusive_state_lock(command: Option<&Command>) -> bool {
     match command {
-        Some(
-            Command::Check
-            | Command::Init(_)
-            | Command::Scan(_)
-            | Command::Apply(_)
-            | Command::Undo(_),
-        ) => true,
+        Some(Command::Init(_) | Command::Scan(_) | Command::Apply(_) | Command::Undo(_)) => true,
         Some(Command::Setup(args)) => !args.check,
         Some(Command::Report(args)) => args.finding.is_none(),
         Some(Command::Plan(args)) => args.show.is_none(),
@@ -698,7 +712,7 @@ fn command_requires_exclusive_state_lock(command: Option<&Command>) -> bool {
                 | LifecycleCommand::Recovery
                 | LifecycleCommand::Delete(_)
         ),
-        Some(Command::Find(_) | Command::Status | Command::Mcp) | None => false,
+        Some(Command::Check | Command::Find(_) | Command::Status | Command::Mcp) | None => false,
     }
 }
 
@@ -2477,26 +2491,8 @@ fn report_command(
     }
     let (scan_id, scan): (ScanId, ScanResult) = latest_scan(store)?;
     require_content_identity(&scan)?;
-    if let Some(existing) = store.latest_report()? {
-        if existing.scan_id == scan_id
-            && existing.summary["session_coverage_presentation_version"].as_u64()
-                == Some(u64::from(SESSION_COVERAGE_PRESENTATION_VERSION))
-            && report_supports_source_confirmation_kind(&existing)
-            && report_supports_finding_decision_fields(&existing)
-            && existing.summary["exposed_metadata_footprint"].is_object()
-            && existing.summary["overview"].is_object()
-            && existing.summary["semantic_overlap_candidates"].is_object()
-            && (scan.native_visibility.is_none()
-                || existing.summary["native_visibility"].is_object())
-            && (scan.codex_visibility.is_none() || existing.summary["codex_visibility"].is_object())
-            && (scan.hermes_visibility.is_none()
-                || existing.summary["hermes_visibility"].is_object())
-        {
-            let mut report = existing.summary.clone();
-            report["shared_adoption"] = json!(shared_adoption::guidance(&scan, &scan_id));
-            restore_inferred_exposure_ids(&mut report, &scan, &scan_id, request)?;
-            return Ok(select_report_view(&report, request));
-        }
+    if let Some(report) = cached_report(store, &scan_id, &scan, request)? {
+        return Ok(report);
     }
     let report = crate::query::build_report(&scan);
     let report_id = ReportId::new();
@@ -9028,6 +9024,9 @@ fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Res
         )?;
     }
 
+    if scan.session_sampling_deferred {
+        return Ok(());
+    }
     for usage in &scan.usage {
         let Some(skill_id) = skill_ids.get(&usage.skill_id).cloned() else {
             continue;

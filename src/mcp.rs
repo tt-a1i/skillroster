@@ -229,6 +229,7 @@ fn call_tool(cli: &Cli, params: Value) -> std::result::Result<Value, String> {
                 limit: input.limit,
                 variant_skill_id: input.variant_skill_id,
                 variant_placement_id: input.variant_placement_id,
+                refresh: input.require_snapshot.is_none(),
                 require_snapshot: input.require_snapshot,
             })
         }
@@ -252,11 +253,7 @@ fn execute(base: &Cli, command: Command) -> Value {
         command: Some(command),
     };
     let command_name = cli.command_name();
-    let process = if matches!(cli.command, Some(Command::Find(_))) {
-        crate::app::run_mcp_find_process(cli)
-    } else {
-        crate::app::run_process(cli)
-    };
+    let process = crate::app::run_process(cli);
     let output = match process {
         Ok((_, Ok(output))) => output.json,
         Ok((context, Err(error))) => {
@@ -264,12 +261,5 @@ fn execute(base: &Cli, command: Command) -> Value {
         }
         Err(error) => crate::app::error_json(command_name, error.as_ref()),
     };
-    let mut envelope: Value = serde_json::from_str(&output).expect("CLI produces a JSON envelope");
-    if command_name == "find"
-        && envelope["ok"] == true
-        && envelope["result"].get("scan_performed").is_none()
-    {
-        envelope["result"]["scan_performed"] = json!(false);
-    }
-    envelope
+    serde_json::from_str(&output).expect("CLI produces a JSON envelope")
 }

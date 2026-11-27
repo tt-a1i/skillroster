@@ -1,5 +1,5 @@
 mod freshness;
-pub(crate) use freshness::filesystem_fingerprint;
+pub(crate) use freshness::{MetadataBudgetExceeded, filesystem_fingerprint};
 
 use crate::harness::{
     AgentKind, SessionSignal, SkillDiscoverySemantics, known_agent_roots,
@@ -528,6 +528,10 @@ pub struct ScanResult {
     /// Bounded metadata signature for implicit check/MCP reuse; not content identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem_fingerprint: Option<String>,
+    /// Directory-only discovery skipped session sampling. Usage, if present,
+    /// consists of prior observations for still-present identities.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_sampling_deferred: bool,
     /// Invocation scope for implicit Snapshot reuse; absent on legacy scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_configuration: Option<SnapshotConfiguration>,
@@ -1162,8 +1166,14 @@ fn contained_directory(base: &Path, candidate: &Path) -> Option<PathBuf> {
 }
 
 pub fn scan(options: &ScanOptions) -> io::Result<ScanResult> {
+    scan_with_fingerprint(options, filesystem_fingerprint(options).ok().flatten())
+}
+
+pub(crate) fn scan_with_fingerprint(
+    options: &ScanOptions,
+    before: Option<String>,
+) -> io::Result<ScanResult> {
     require_unicode_scan_options(options)?;
-    let before = filesystem_fingerprint(options);
     let mut result = ScanResult {
         entrypoint_bytes_observed: true,
         hermes_discovery_contract_version: Some(HERMES_DISCOVERY_CONTRACT_VERSION),
@@ -1356,10 +1366,10 @@ pub fn scan(options: &ScanOptions) -> io::Result<ScanResult> {
         }
     }
 
-    let after = filesystem_fingerprint(options);
+    let after = filesystem_fingerprint(options).ok().flatten();
     result.filesystem_fingerprint = before.filter(|before| Some(before) == after.as_ref());
     if result.filesystem_fingerprint.is_none() {
-        result.warnings.push("Filesystem inventory changed during Scan or exceeded the bounded metadata walk; check and unpinned MCP reads will refresh before reuse".into());
+        result.warnings.push("Filesystem inventory changed during Scan or exceeded the bounded metadata walk; automatic reads require a complete signature".into());
     }
     result.skills.sort_by(|a, b| a.id.cmp(&b.id));
     result.placements.sort_by(|a, b| a.id.cmp(&b.id));

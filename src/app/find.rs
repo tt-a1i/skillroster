@@ -1,9 +1,33 @@
 use super::*;
 
+pub(super) fn require_find_id(args: &crate::cli::FindArgs, scan_id: &ScanId) -> Result<()> {
+    if let Some(expected) = args.require_snapshot.as_deref() {
+        let expected = ScanId::parse(expected.to_owned())?;
+        if &expected != scan_id {
+            return Err(FindSnapshotChanged {
+                expected_snapshot_id: expected,
+                actual_snapshot_id: scan_id.clone(),
+                retry_argv: find_action_argv(
+                    &args.task,
+                    &normalize_retrieval_hints(&args.hints),
+                    FindActionKind::InspectVariants {
+                        limit: usize::from(args.limit),
+                    },
+                    Some(scan_id),
+                ),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn find_command(
     store: &StateStore,
     state_dir: &Path,
     args: &crate::cli::FindArgs,
+    scan_id: ScanId,
+    scan: ScanResult,
 ) -> Result<(Value, Vec<SuggestedAction>)> {
     let task = args.task.as_str();
     let hints = args.hints.as_slice();
@@ -11,7 +35,6 @@ pub(super) fn find_command(
     let load = args.load;
     let variant_skill_id = args.variant_skill_id.as_deref();
     let variant_placement_id = args.variant_placement_id.as_deref();
-    let required_snapshot_id = args.require_snapshot.as_deref();
     if (variant_skill_id.is_some() || variant_placement_id.is_some()) && !load {
         return Err(SkillLoadBlocked {
             reason: "variant_selector_requires_load",
@@ -28,24 +51,6 @@ pub(super) fn find_command(
         .into());
     }
     let retrieval_hints = normalize_retrieval_hints(hints);
-    let (scan_id, scan) = latest_scan(store)?;
-    if let Some(expected) = required_snapshot_id {
-        let expected = ScanId::parse(expected.to_owned())?;
-        if expected != scan_id {
-            return Err(FindSnapshotChanged {
-                expected_snapshot_id: expected,
-                actual_snapshot_id: scan_id.clone(),
-                retry_argv: find_action_argv(
-                    task,
-                    &retrieval_hints,
-                    FindActionKind::InspectVariants { limit },
-                    Some(&scan_id),
-                ),
-            }
-            .into());
-        }
-    }
-    require_content_identity(&scan)?;
     let retrieval_query = crate::query::RetrievalQuery::from_task_and_hints(
         task,
         retrieval_hints.iter().map(String::as_str),
@@ -61,15 +66,18 @@ pub(super) fn find_command(
         .iter()
         .map(|skill| skill.id.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let roster = store.roster_states()?;
+    let states = |id: &str| roster.get(id).map(Vec::as_slice).unwrap_or_default();
     let mut archived_ids = BTreeSet::new();
-    for skill_id in routable_ids.clone() {
-        let id = SkillId::parse(skill_id.clone())?;
-        let states = store.roster_states_for_skill(&id)?;
-        if !states.is_empty() && states.iter().all(|state| *state == RosterState::Archived) {
-            routable_ids.remove(&skill_id);
-            archived_ids.insert(skill_id);
+    routable_ids.retain(|id| {
+        let current = states(id);
+        let archived =
+            !current.is_empty() && current.iter().all(|state| *state == RosterState::Archived);
+        if archived {
+            archived_ids.insert(id.clone());
         }
-    }
+        !archived
+    });
     if crate::query::contains_cjk(retrieval_query.text()) {
         candidate_ids.extend(routable_ids.iter().cloned());
     }
@@ -113,8 +121,7 @@ pub(super) fn find_command(
     for found in &mut matches {
         let mut drifted_variants = 0_usize;
         if found.variants.is_empty() {
-            let skill_id = SkillId::parse(found.skill_id.clone())?;
-            found.roster_state = current_roster_state(&store.roster_states_for_skill(&skill_id)?);
+            found.roster_state = current_roster_state(states(&found.skill_id));
             let current = current_readable_skill_paths_with_observations(
                 &scan,
                 state_dir,
@@ -125,9 +132,7 @@ pub(super) fn find_command(
             drifted_variants += usize::from(current.drifted);
         } else {
             for variant in &mut found.variants {
-                let skill_id = SkillId::parse(variant.skill_id.clone())?;
-                variant.roster_state =
-                    current_roster_state(&store.roster_states_for_skill(&skill_id)?);
+                variant.roster_state = current_roster_state(states(&variant.skill_id));
                 let current = current_readable_skill_paths_with_observations(
                     &scan,
                     state_dir,
@@ -237,7 +242,7 @@ pub(super) fn find_command(
             .first()
             .map(|ranked| {
                 select_top_match_variant(
-                    store,
+                    &roster,
                     &scan,
                     &routable_ids,
                     ranked,
@@ -769,9 +774,13 @@ pub(super) fn bind_variant_findings(
     matches: &mut [crate::query::FindMatch],
     observations: &mut content_choice::FindReadObservations,
 ) -> Result<(Vec<SuggestedAction>, bool)> {
-    let report = store
-        .latest_report()?
-        .filter(|report| report.scan_id == *scan_id);
+    let report = if matches.iter().any(|found| found.variant_count > 1) {
+        store
+            .latest_report()?
+            .filter(|report| report.scan_id == *scan_id)
+    } else {
+        None
+    };
     let mut actions = Vec::new();
     let mut action_argvs = BTreeSet::new();
     let mut rescan_required = false;

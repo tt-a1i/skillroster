@@ -232,6 +232,10 @@ pub struct FindArgs {
     #[arg(long, value_name = "PLACEMENT_ID", requires = "load")]
     pub variant_placement_id: Option<String>,
 
+    /// Refresh directory inventory when needed, without sampling session logs.
+    #[arg(long, conflicts_with = "require_snapshot")]
+    pub refresh: bool,
+
     /// Fail closed unless the latest Snapshot still matches this opaque ID.
     #[arg(long, value_name = "SCAN_ID")]
     pub require_snapshot: Option<String>,

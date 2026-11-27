@@ -168,7 +168,7 @@ pub(super) fn placement_read_state_with_observations(
 }
 
 pub(super) fn select_top_match_variant(
-    store: &StateStore,
+    roster: &BTreeMap<String, Vec<RosterState>>,
     scan: &ScanResult,
     routable_ids: &BTreeSet<String>,
     ranked: &crate::query::FindMatch,
@@ -238,9 +238,8 @@ pub(super) fn select_top_match_variant(
     selected.skill_id = skill_id.to_owned();
     selected.name = observed.name.clone();
     selected.source = observed.metadata.source.clone();
-    selected.roster_state = current_roster_state(
-        &store.roster_states_for_skill(&SkillId::parse(skill_id.to_owned())?)?,
-    );
+    selected.roster_state =
+        current_roster_state(roster.get(skill_id).map(Vec::as_slice).unwrap_or_default());
     selected.paths = scan
         .placements
         .iter()

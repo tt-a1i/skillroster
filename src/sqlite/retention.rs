@@ -2,8 +2,8 @@ use rusqlite::Connection;
 
 use super::StorageResult;
 
-/// Preserve the current and previous completed scans and the two most
-/// recent reported scans. The extra report anchor bridges an unreported scan.
+/// Keep comparable inventory, sampled usage and Report generations even
+/// when catalog-only Find refreshes occur between governance commands.
 pub(super) fn retire_history(connection: &Connection) -> StorageResult<()> {
     connection.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS retained_snapshots (
@@ -13,6 +13,12 @@ pub(super) fn retire_history(connection: &Connection) -> StorageResult<()> {
              SELECT id FROM (
                  SELECT id FROM scans WHERE status = 'completed'
                  ORDER BY completed_at DESC, started_at DESC, rowid DESC LIMIT 2
+             )
+             UNION SELECT scan_id FROM (
+                 SELECT p.scan_id FROM scan_payloads p JOIN scans s ON s.id = p.scan_id
+                 WHERE s.status = 'completed'
+                   AND COALESCE(json_extract(p.payload_json, '$.session_sampling_deferred'), 0) = 0
+                 ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 2
              )
              UNION SELECT scan_id FROM (
                  SELECT scan_id FROM reports GROUP BY scan_id

@@ -2943,24 +2943,45 @@ impl fmt::Debug for StateLock {
 
 impl StateLock {
     pub(crate) fn acquire_shared(state_dir: &Path) -> Result<Self> {
-        Self::acquire(state_dir, false)
+        Self::acquire(state_dir, false, false)
     }
 
     pub(crate) fn acquire_exclusive(state_dir: &Path) -> Result<Self> {
-        Self::acquire(state_dir, true)
+        Self::acquire(state_dir, true, false)
     }
 
-    fn acquire(state_dir: &Path, exclusive: bool) -> Result<Self> {
+    // Automatic refresh releases its read guard before waiting for a writer.
+    // Once acquired, callers reopen the database and recheck under this guard.
+    pub(crate) fn for_inspection(state_dir: &Path, exclusive: bool) -> Result<Self> {
+        Self::acquire(state_dir, exclusive, true)
+    }
+
+    fn acquire(state_dir: &Path, exclusive: bool, wait: bool) -> Result<Self> {
         let path = state_dir.join("write.lock");
         let anchored = AnchoredFs::open(&[], state_dir, &SystemDirectorySync)
             .map_err(|error| ChangeError::io("open state root handle", state_dir, error))?;
         let file = anchored
             .open_private_lock(&path)
             .map_err(|e| ChangeError::io("open state lock", &path, e))?;
-        let result = if exclusive {
-            FileExt::try_lock_exclusive(&file)
-        } else {
-            FileExt::try_lock_shared(&file)
+        let started = std::time::Instant::now();
+        let result = loop {
+            let attempt = if exclusive {
+                FileExt::try_lock_exclusive(&file)
+            } else {
+                FileExt::try_lock_shared(&file)
+            };
+            // A human may be sitting at Init confirmation under the writer
+            // lock. Use SQLite's busy timeout for automatic reads as well.
+            if wait
+                && attempt.as_ref().is_err_and(|error| {
+                    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                })
+                && started.elapsed() < std::time::Duration::from_secs(5)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            break attempt;
         };
         result.map_err(|error| {
             let mut result = ChangeError::new(

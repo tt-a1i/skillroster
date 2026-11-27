@@ -1175,6 +1175,37 @@ impl StateStore {
             .transpose()
     }
 
+    pub(crate) fn latest_sampling_deferred(&self) -> StorageResult<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT COALESCE(json_extract(p.payload_json, '$.session_sampling_deferred'), 0)
+             FROM scans s JOIN scan_payloads p ON s.id = p.scan_id WHERE s.status = 'completed'
+             ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn roster_states(
+        &self,
+    ) -> StorageResult<std::collections::BTreeMap<String, Vec<crate::model::RosterState>>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT skill_id, state FROM roster_entries ORDER BY skill_id, agent_id")?;
+        let mut rows = statement.query([])?;
+        let mut states = std::collections::BTreeMap::<String, Vec<_>>::new();
+        while let Some(row) = rows.next()? {
+            states
+                .entry(row.get(0)?)
+                .or_default()
+                .push(enum_from_text(&row.get::<_, String>(1)?)?);
+        }
+        Ok(states)
+    }
+
     pub fn roster_states_for_skill(
         &self,
         skill_id: &SkillId,

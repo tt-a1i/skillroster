@@ -299,7 +299,12 @@ fn secure_opened_path(file: &File, directory: bool) -> io::Result<()> {
     } else {
         STATE_FILE_MODE
     };
-    file.set_permissions(fs::Permissions::from_mode(mode))
+    // chmod also changes ctime. Preserve the freshness signature of an
+    // already-private hosted Library when opening it for inspection.
+    if file.metadata()?.permissions().mode() & 0o7777 != mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

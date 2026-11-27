@@ -265,3 +265,36 @@ Verify applied Snapshot history after ordinary retirement.
     assert_eq!(undone["verification"], "passed");
     assert_eq!(fs::read_to_string(skill).unwrap(), original);
 }
+
+#[test]
+fn directory_refreshes_preserve_the_last_two_session_samples() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    let root = home.join(".codex/skills");
+    fs::create_dir_all(&root).unwrap();
+    let samples = [cli(&home, &state, &["scan"]), cli(&home, &state, &["scan"])];
+    for index in 0..4 {
+        let name = format!("new-{index}");
+        let dir = root.join(&name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        assert_eq!(
+            cli(&home, &state, &["find", "--refresh", &name])["scan_performed"],
+            true
+        );
+    }
+    let db = Connection::open(state.join("skillroster.db")).unwrap();
+    for sample in samples {
+        let id = sample["snapshot_id"].as_str().unwrap();
+        assert!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM scan_payloads WHERE scan_id = ?1)",
+                [id],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(integer(&db, "SELECT count(*) FROM scan_payloads"), 4);
+}

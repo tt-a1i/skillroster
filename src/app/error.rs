@@ -1261,6 +1261,9 @@ fn classify_generic_error(error: &(dyn std::error::Error + 'static)) -> (&'stati
     if error.downcast_ref::<crate::model::InvalidId>().is_some() {
         return ("invalid_id", false);
     }
+    if error.is::<scan::MetadataBudgetExceeded>() {
+        return ("filesystem_freshness_budget_exceeded", false);
+    }
     if let Some(change) = error.downcast_ref::<crate::change::ChangeError>() {
         return (change.code, change.retryable);
     }

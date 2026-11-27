@@ -528,6 +528,24 @@ reuse. Explicit `scan` remains available. JSON keeps the versioned envelope with
 Snapshot/Report persistence changes only local observation state.
 A pinned MCP `require_snapshot` read validates the existing Snapshot and disk
 signature without refreshing; mismatching IDs retain optimistic-lock errors.
+CLI `find --require-snapshot` enforces the same disk and policy checks.
+Freshness covers the consumed Codex config, Claude user and explicitly selected
+project settings, Hermes config, and local session-evidence exclusions.
+Above the 100,000-entry metadata budget, automatic and pinned reads return
+`filesystem_freshness_budget_exceeded` before starting a Scan. Explicit Scan
+and ordinary frozen CLI Find remain available for inventories above that bound.
+
+Check and Find share the state lock for cache hits. A missing Snapshot or
+Report that requires persistence is checked again under the exclusive lock.
+Unpinned MCP Find and CLI `find --refresh` refresh directory inventory without
+reading session files. The Snapshot and Find result record
+`session_sampling_deferred`. A directory refresh carries prior usage facts
+only for the same discovery scope, remaining Skill IDs and allowed Agents.
+Coverage describes sessions sampled by this Snapshot. Check, explicit Scan,
+new Report generation and Plan creation use the normal bounded session sample. A
+request bound to an earlier Finding or Snapshot keeps its original ID checks.
+Ordinary CLI Find continues to inspect the frozen Snapshot and verify loads.
+
 Project-local `.agents/skills` and `.claude/skills` under the current directory
 produce bounded explicit-selection hints when not already selected. Merely
 seeing these directories reads no contents, adds no roots and grants no
@@ -1084,8 +1102,9 @@ SkillRoster uses one SQLite database at `~/.skillroster/skillroster.db`, includi
   when its indexed text changes and retires identities absent from the two
   latest completed Snapshots.
 - After a successful Scan, SkillRoster retains the two latest completed
-  Snapshots and the two most recently reported Snapshots. These sets may
-  overlap. The Report pair preserves historical Finding comparisons across
+  Snapshots, the two latest completed Snapshots with session sampling, and the
+  two most recently reported Snapshots. These sets may overlap. Catalog refreshes
+  preserve the sampled pair for comparison. The Report pair preserves historical Finding comparisons across
   intervening Scans. Each retained Snapshot keeps its two most recent Reports.
   Plans, mutation invalidations, and durable source-root permissions preserve
   the Snapshots they reference. Plans and source-root permissions also preserve
