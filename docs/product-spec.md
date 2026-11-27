@@ -1079,6 +1079,22 @@ SkillRoster uses one SQLite database at `~/.skillroster/skillroster.db`, includi
   retained separately with `derivation=legacy_scan_aggregate` and must not be
   combined with source-month observations.
 - Plans and Receipts remain until explicitly purged.
+- SQLite stores a single copy of each distinct normalized Skill body. Snapshots
+  retain their own metadata and content references. FTS updates a Skill only
+  when its indexed text changes and retires identities absent from the two
+  latest completed Snapshots.
+- After a successful Scan, SkillRoster retains the two latest completed
+  Snapshots and the two most recently reported Snapshots. These sets may
+  overlap. The Report pair preserves historical Finding comparisons across
+  intervening Scans. Each retained Snapshot keeps its two most recent Reports.
+  Plans, mutation invalidations, and durable source-root permissions preserve
+  the Snapshots they reference. Plans and source-root permissions also preserve
+  their referenced Reports. Raw usage observations and source baselines may
+  keep a Scan ID after its Snapshot payload is retired.
+- Each distinct inferred Exposed observation has one retained Evidence and
+  usage-event pair. Reports reconstruct its Snapshot-scoped Evidence from
+  the retained observation. Deferred session sampling carries forward the
+  original retention time for observations with no event timestamp.
 - Overflow source-confirmation details are versioned local artifacts retained until explicitly purged or local state is deleted.
 - `status` exposes storage location, retention state, and retained source-confirmation artifact counts and bytes.
 - Home is a bounded projection of the same current-state and continuation

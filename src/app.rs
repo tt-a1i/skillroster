@@ -46,7 +46,9 @@ mod interactive;
 mod library_visibility;
 mod roster_guidance;
 mod shared_adoption;
+mod usage_storage;
 use roster_guidance::{finding_roster_planning, finding_roster_planning_decision};
+use usage_storage::restore_inferred_exposure_ids;
 
 pub(crate) use inspection::run_mcp_find_process;
 use inspection::scan_command;
@@ -2292,6 +2294,14 @@ fn report_command(
                 crate::query::FindingKind::FiveStageUsageEvidence,
             ) {
                 let mut evidence = store.finding_evidence(&id)?;
+                let stored_ids: std::collections::HashSet<_> =
+                    evidence.iter().map(|record| record.id.clone()).collect();
+                evidence.extend(
+                    store
+                        .inferred_exposure_evidence(&report.scan_id)?
+                        .into_iter()
+                        .filter(|record| !stored_ids.contains(&record.id)),
+                );
                 for record in &mut evidence {
                     if record.kind == EvidenceKind::Coverage {
                         normalize_public_coverage_details(&mut record.details)?;
@@ -2484,11 +2494,18 @@ fn report_command(
         {
             let mut report = existing.summary.clone();
             report["shared_adoption"] = json!(shared_adoption::guidance(&scan, &scan_id));
+            restore_inferred_exposure_ids(&mut report, &scan, &scan_id, request)?;
             return Ok(select_report_view(&report, request));
         }
     }
     let report = crate::query::build_report(&scan);
     let report_id = ReportId::new();
+    let inferred_exposure_references = scan
+        .usage
+        .iter()
+        .filter(|usage| crate::sqlite::is_inferred_exposure(usage))
+        .map(scan::UsageEvidence::evidence_reference)
+        .collect::<BTreeSet<_>>();
     let findings = report
         .findings
         .iter()
@@ -2497,6 +2514,7 @@ fn report_command(
             let evidence_ids = finding
                 .evidence
                 .iter()
+                .filter(|reference| !inferred_exposure_references.contains(*reference))
                 .map(|reference| evidence_id(&scan_id, reference))
                 .collect::<Result<Vec<_>>>()?;
             let mut record = FindingRecord {
@@ -2554,7 +2572,7 @@ fn report_command(
         "missing_root_agents": report.metrics.agents_missing_session_roots,
         "inaccessible_agents": report.metrics.agents_with_inaccessible_session_roots
     });
-    let value = json!({
+    let mut value = json!({
         "report_id": report_id,
         "session_coverage_presentation_version": SESSION_COVERAGE_PRESENTATION_VERSION,
         "roster_guidance_version": 2,
@@ -2603,12 +2621,13 @@ fn report_command(
     store.save_report(
         &ReportRecord {
             id: report_id,
-            scan_id,
+            scan_id: scan_id.clone(),
             created_at: Utc::now().timestamp(),
             summary: value.clone(),
         },
         &findings,
     )?;
+    restore_inferred_exposure_ids(&mut value, &scan, &scan_id, request)?;
     Ok(select_report_view(&value, request))
 }
 
@@ -8719,6 +8738,7 @@ fn setup_command_with_manifests_for_agent<'a>(
 }
 
 fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Result<()> {
+    store.register_unmapped_fts_rows()?;
     let observed_at = Utc::now().timestamp();
     let mut agent_ids = std::collections::BTreeMap::new();
     for agent in AgentKind::ALL {
@@ -9017,7 +9037,23 @@ fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Res
         };
         let agent_id = agent_ids[&usage.agent].clone();
         let reference = usage.evidence_reference();
-        let evidence_id = save_reference_evidence(
+        let event = UsageEvent {
+            evidence_id: evidence_id(scan_id, &reference)?,
+            skill_id: skill_id.clone(),
+            agent_id,
+            stage: usage_stage(usage.stage),
+            quality: evidence_quality(usage.quality),
+            source_path_digest: usage.source_path_digest.clone(),
+            observed_event_count: usage.event_count,
+            occurred_at: usage
+                .last_seen_unix
+                .and_then(|value| i64::try_from(value).ok()),
+            outcome: None,
+        };
+        if crate::sqlite::is_inferred_exposure(usage) && store.usage_event_exists(&event)? {
+            continue;
+        }
+        save_reference_evidence(
             store,
             scan_id,
             &reference,
@@ -9041,19 +9077,7 @@ fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Res
             }),
             observed_at,
         )?;
-        store.save_usage_event(&UsageEvent {
-            evidence_id,
-            skill_id,
-            agent_id,
-            stage: usage_stage(usage.stage),
-            quality: evidence_quality(usage.quality),
-            source_path_digest: usage.source_path_digest.clone(),
-            observed_event_count: usage.event_count,
-            occurred_at: usage
-                .last_seen_unix
-                .and_then(|value| i64::try_from(value).ok()),
-            outcome: None,
-        })?;
+        store.save_usage_event(&event)?;
     }
     Ok(())
 }
