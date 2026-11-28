@@ -607,6 +607,30 @@ impl StateStore {
             .transpose()
     }
 
+    /// Inventory comparison never reads Skill bodies, which may be interned.
+    pub(crate) fn previous_full_scan_inventory(
+        &self,
+        current: &ScanId,
+    ) -> StorageResult<Option<(ScanId, crate::scan::ScanResult)>> {
+        let stored = self
+            .connection
+            .query_row(
+                "SELECT p.scan_id, p.payload_json FROM scan_payloads p
+                 JOIN scans s ON s.id = p.scan_id JOIN scans current ON current.id = ?1
+                 WHERE s.status = 'completed'
+                   AND (s.completed_at, s.started_at, s.rowid) <
+                       (current.completed_at, current.started_at, current.rowid)
+                   AND json_extract(p.payload_json, '$.session_sampling_deferred') IS NOT 1
+                 ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 1",
+                [current.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        stored
+            .map(|(id, payload)| Ok((ScanId::parse(id).map_err(invalid_id)?, from_json(&payload)?)))
+            .transpose()
+    }
+
     pub fn snapshot_invalidating_receipt(
         &self,
         scan_id: &ScanId,

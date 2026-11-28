@@ -1,5 +1,7 @@
 use super::*;
 
+mod comparison;
+
 pub(super) fn read_command(
     action_context: &ActionContext,
     home: &Path,
@@ -90,6 +92,8 @@ pub(super) fn read_command(
         };
         let actions = report_actions(&report, ReportRequest::Summary);
         report["scan_performed"] = json!(scanned);
+        let previous = store.previous_full_scan_inventory(&id)?;
+        report["changes_since_previous"] = comparison::summarize(&snapshot, previous.as_ref());
         report["project_local_skill_roots"] =
             json!(project_local_skill_roots(home, roots, sources)?);
         return command_output(

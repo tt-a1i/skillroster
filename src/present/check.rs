@@ -53,6 +53,7 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
         ],
         width,
     );
+    changes_since_previous(&value["changes_since_previous"], lines, width);
     if let Some(roots) = value["project_local_skill_roots"]
         .as_array()
         .filter(|roots| !roots.is_empty())
@@ -146,6 +147,136 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
             "Next: review IDs and evidence with report --findings."
         },
     ));
+}
+
+fn changes_since_previous(changes: &Value, lines: &mut Vec<String>, width: usize) {
+    let label = "Since previous";
+    let unavailable = match changes["state"].as_str() {
+        Some("first_snapshot") => "first comparable Snapshot",
+        Some("scope_changed") => "Skill discovery scope changed",
+        Some("incomplete_coverage") => "incomplete Snapshot coverage",
+        Some("compared") => "",
+        _ => return,
+    };
+    if !unavailable.is_empty() {
+        fact(lines, label, unavailable);
+        return;
+    }
+
+    let counts = &changes["counts"];
+    let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+    let mut items = Vec::new();
+    for (noun, added, removed) in [
+        ("Skills", "skills_added", "skills_removed"),
+        ("placements", "placements_added", "placements_removed"),
+        (
+            "broken links",
+            "broken_links_introduced",
+            "broken_links_cleared",
+        ),
+        (
+            "escaping links",
+            "escaping_links_introduced",
+            "escaping_links_cleared",
+        ),
+    ] {
+        let (added, removed) = (count(added), count(removed));
+        if added != 0 || removed != 0 {
+            items.push(format!("{noun} +{added}/−{removed}"));
+        }
+    }
+    for (singular, plural, field) in [
+        ("Skill updated", "Skills updated", "skills_updated"),
+        (
+            "fingerprint change",
+            "fingerprint changes",
+            "fingerprints_changed",
+        ),
+        (
+            "exposure change",
+            "exposure changes",
+            "default_exposure_changed",
+        ),
+    ] {
+        let total = count(field);
+        if total != 0 {
+            let noun = if total == 1 { singular } else { plural };
+            items.push(format!("{total} {noun}"));
+        }
+    }
+    if items.is_empty() {
+        items.push("no observed changes".into());
+    }
+    let exposure = &changes["default_exposure"];
+    items.push(format!(
+        "exposure {} → {}",
+        text(exposure, "before"),
+        text(exposure, "after")
+    ));
+    if let Some(agents) = changes["by_agent"].as_object() {
+        let changed = agents
+            .iter()
+            .filter(|(_, exposure)| exposure["before"] != exposure["after"])
+            .collect::<Vec<_>>();
+        for (agent, exposure) in changed.iter().take(3) {
+            items.push(format!(
+                "{} {} → {}",
+                core_agent_label(agent),
+                text(exposure, "before"),
+                text(exposure, "after")
+            ));
+        }
+        if changed.len() > 3 {
+            items.push(format!("{} more Agents", changed.len() - 3));
+        }
+    }
+    fact_items(lines, label, items, width);
+    if let Some(examples) = changes["examples"].as_array() {
+        let mut items = Vec::new();
+        for example in examples {
+            let before = &example["before"]["skill"];
+            let after = &example["after"]["skill"];
+            let skill = if after.is_object() { after } else { before };
+            let Some(name) = skill["name"].as_str() else {
+                continue;
+            };
+            let agents = skill["default_exposed_agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(core_agent_label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let action = example["kinds"][0].as_str();
+            let name = match action {
+                Some("skill_added" | "placement_added") => format!("+ {name}"),
+                Some("skill_removed" | "placement_removed") => format!("− {name}"),
+                Some("fingerprint_changed") => format!("{name} updated"),
+                _ => name.to_owned(),
+            };
+            let item = if agents.is_empty() {
+                name
+            } else {
+                format!("{name} ({agents})")
+            };
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        if !items.is_empty() {
+            fact_items(
+                lines,
+                "Example Skills",
+                items
+                    .iter()
+                    .take(2)
+                    .map(|item| middle_truncate(item, width.saturating_sub(25)))
+                    .collect(),
+                width,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

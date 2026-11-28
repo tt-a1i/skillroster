@@ -91,6 +91,10 @@ fn repeated_scans_reuse_indexed_bodies_and_retire_comparable_history() {
     let mut page_counts = Vec::new();
     let mut fts_changes = None;
     for generation in 0..8 {
+        if generation == 7 {
+            // An integrity-bearing file changes the package fingerprint while leaving search text intact.
+            fs::write(skills.join("utility-000/.gitignore"), "*.tmp\n").unwrap();
+        }
         let scan = cli(&home, &state, &["scan", "--summary"]);
         snapshots.push(scan["snapshot_id"].as_str().unwrap().to_owned());
         reports.push(cli(&home, &state, &["report", "--full"]));
@@ -135,6 +139,13 @@ fn repeated_scans_reuse_indexed_bodies_and_retire_comparable_history() {
         0
     );
     assert!(page_counts[7] <= page_counts[4] + 12, "{page_counts:?}");
+    let checked = cli(&home, &state, &["check"]);
+    assert_eq!(checked["scan_performed"], false);
+    assert_eq!(checked["snapshot_id"], snapshots[7]);
+    let changes = &checked["changes_since_previous"];
+    assert_eq!(changes["baseline_snapshot_id"], snapshots[6]);
+    assert_eq!(changes["counts"]["fingerprints_changed"], 1);
+
     let previous_usage = finding(&reports[6], "five_stage_usage_evidence");
     let history = cli(
         &home,
