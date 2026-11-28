@@ -412,9 +412,9 @@ fn named_groups_survive_compact_findings_and_legacy_report_backfill() {
         }
         #[cfg(unix)]
         {
-            let (_, command) = render.split_once("Next: ").unwrap();
+            let (_, command) = render.split_once("Next:").unwrap();
             let output = Command::new("sh")
-                .args(["-c", &format!("{} --json", command.trim_end())])
+                .args(["-c", &format!("{} --json", command.trim())])
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
