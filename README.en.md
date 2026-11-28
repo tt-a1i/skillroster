@@ -60,7 +60,7 @@ review Findings and next steps. `init` previews installation or upgrade targets;
 Enter confirms and Esc cancels. Success returns a verified Receipt, Undo and a
 copyable Agent prompt. Inspection needs no initialization.
 
-Install v1.9.1 through `brew install tt-a1i/skillroster/skillroster`
+Install v1.10.0 through `brew install tt-a1i/skillroster/skillroster`
 or [Release/Cargo/Windows installation](docs/installation.md).
 
 Or connect the optional local read-only MCP server without installing Bootstrap
@@ -77,9 +77,11 @@ Then ask:
 
 MCP offers search and diagnostics; changes still use CLI Plan, confirmation,
 Apply and Receipt. [npx packaging and Cursor configuration](docs/installation.md#optional-local-stdio-mcp)
-are provided; run `npx skillroster check` to inspect (the npm release is currently v1.9.1). Existing users can inspect Bootstrap with `setup --check --json`.
+are provided; run `npx skillroster check` to inspect. The npm release is currently v1.9.1.
+The v1.10.0 npm packages are pending publication. Existing users can inspect
+Bootstrap with `setup --check --json`.
 
-### v1.10.0 source-candidate features
+### v1.10.0 features
 
 `skillroster find --project . --load -- "review this pull request"` searches your user Skills together with the project's `.agents/skills` and `.claude/skills`. MCP clients can pass `project_root` to each `find_skill` call. Results identify each source and require an explicit choice for conflicting copies. Switching projects reuses the user Snapshot. After another tool installs or upgrades Skills, `check` and `inspect_skills` show what changed between comparable Snapshots, including default exposure.
 
@@ -209,11 +211,10 @@ instead of pretending the adapters are interchangeable.
 
 ## Project status
 
-v1.9.1 improves retrieval, session sampling and local freshness.
-
-The current public release is **v1.9.1**. The local governance loop covers discovery, reporting, search, planning, Apply/Undo, recovery, and eight direct Agent adapters. Published artifacts and controlled acceptance are documented separately from independent-user evidence.
+The current public release is **v1.10.0**. The local governance loop covers discovery, reporting, search, planning, Apply/Undo, recovery, and eight direct Agent adapters. Published artifacts and controlled acceptance are documented separately from independent-user evidence.
 
 - [Latest release](https://github.com/tt-a1i/skillroster/releases/latest)
+- [v1.10.0 release receipt](docs/acceptance/release-v1.10.0.md)
 - [v1.9.0 release and platform evidence](docs/acceptance/release-v1.9.0.md)
 - [v1.8.48 release and platform evidence](docs/acceptance/release-v1.8.48.md)
 - [Acceptance ledger](docs/acceptance.md)
