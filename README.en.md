@@ -79,9 +79,11 @@ MCP offers search and diagnostics; changes still use CLI Plan, confirmation,
 Apply and Receipt. [npx packaging and Cursor configuration](docs/installation.md#optional-local-stdio-mcp)
 are provided; run `npx skillroster check` to inspect (the npm release is currently v1.9.1). Existing users can inspect Bootstrap with `setup --check --json`.
 
-On the current development branch, `skillroster find --project . --load -- "review this pull request"` searches your user Skills together with the project's `.agents/skills` and `.claude/skills`. MCP clients can pass `project_root` to each `find_skill` call. Results identify each source and require an explicit choice for conflicting copies. Switching projects reuses the user Snapshot. After another tool installs or upgrades Skills, `check` and `inspect_skills` show what changed between comparable Snapshots, including default exposure.
+### v1.10.0 source-candidate features
 
-On the development branch, `check` names up to three same-name or
+`skillroster find --project . --load -- "review this pull request"` searches your user Skills together with the project's `.agents/skills` and `.claude/skills`. MCP clients can pass `project_root` to each `find_skill` call. Results identify each source and require an explicit choice for conflicting copies. Switching projects reuses the user Snapshot. After another tool installs or upgrades Skills, `check` and `inspect_skills` show what changed between comparable Snapshots, including default exposure.
+
+`check` names up to three same-name or
 exact-duplicate groups. MCP `inspect_skills` also returns `group_review`.
 Use `report --finding ID` for Agents, entrypoint paths, and Placement IDs.
 Add `--diff LEFT RIGHT` to compare verified entrypoints. For an actionable
