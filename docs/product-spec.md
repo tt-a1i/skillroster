@@ -486,7 +486,7 @@ skillroster init [--agent <id>] [--modified-choice retain-local|adopt-current]
 skillroster mcp
 skillroster scan [--summary] [--json]
 skillroster report [--summary | --full | --findings [--category <category>] [--severity <severity>] | --finding <id> [--full]] [--limit <n>] [--offset <n>] [--json]
-skillroster find [--hint <text>]... [--limit <n>] [--load] [--variant-skill-id <skill-id>] [--variant-placement-id <placement-id>] [--require-snapshot <scan-id>] [--json] -- <task>
+skillroster find [--project <directory>] [--require-project-digest <digest>] [--hint <text>]... [--limit <n>] [--load] [--variant-skill-id <skill-id>] [--variant-placement-id <placement-id>] [--require-snapshot <scan-id>] [--json] -- <task>
 skillroster plan --stdin [--json]
 skillroster plan --finding <finding-id> [--core-limit <n>] [--json]
 skillroster plan --adopt-shared [--core-limit <n>] [--json]
@@ -546,6 +546,46 @@ new Report generation and Plan creation use the normal bounded session sample. A
 request bound to an earlier Finding or Snapshot keeps its original ID checks.
 Ordinary CLI Find continues to inspect the frozen Snapshot and verify loads.
 
+A task can opt into project-local routing with `find --project <directory>` or
+MCP `find_skill(project_root=...)`. The two supported directories are
+`.agents/skills` (Codex/shared convention) and `.claude/skills` (Claude Code)
+beneath that project. Each call combines those read-only observations with
+the selected user Snapshot. Switching or omitting the project leaves the
+persisted user Snapshot, search index, exposure counts and Reports intact.
+The overlay discovers ordinary package directories under those two roots and
+stops at a package's `SKILL.md`. Discovery allows up to five directory levels,
+1,024 directory entries, 64 packages, 4,096 package entries and 64 MiB of
+package reads across both roots. Package hashing retains its existing depth
+and byte limits. Linked directories and entrypoints cannot authorize reads.
+An incomplete overlay carries coverage details and blocks loading.
+Exact loads retain the 128 KiB entrypoint limit, package fingerprint
+verification and content ambiguity checks.
+Matches and variants identify their contributing placements in `provenance`
+with scope, Agent, root and path. The `user` scope denotes the persisted
+inventory, including explicitly configured roots. The `project` scope denotes a
+placement observed for this request. A successful load identifies the placement used.
+For a project-scoped variant selection, repeat the project, the user
+`snapshot_id` and the returned `project_overlay.digest`. The CLI flags are
+`--require-snapshot` and `--require-project-digest`. The corresponding MCP
+fields are `require_snapshot` and `require_project_digest`. Plain CLI Find
+uses the existing user Snapshot. Use `find --refresh --project .` to prepare
+or refresh that Snapshot on demand.
+
+Check compares the current full Snapshot with the preceding full observation
+of the same scope. Its `changes_since_previous` field summarizes added and
+removed Skills and placements, verified content changes, broken or escaping
+links introduced or resolved, and default placement exposure before and after.
+The `skills_updated` count groups updated placements by resulting Skill ID.
+The `fingerprints_changed` count measures those placements individually.
+Catalog-only Find refreshes cannot supply a baseline.
+A comparison has state `compared` and returns up to five example placements,
+including the Skill name and the Agents with default exposure. Baseline states
+are `first_snapshot`, `scope_changed` and `incomplete_coverage`. A cached Check
+describes the same pair of Snapshots.
+After a full Scan and Report cycle, the ordinary unpinned history retains two
+generations. Recovery, permissions and deferred session sampling can retain
+additional records.
+
 Project-local `.agents/skills` and `.claude/skills` under the current directory
 produce bounded explicit-selection hints when not already selected. Merely
 seeing these directories reads no contents, adds no roots and grants no
@@ -589,7 +629,8 @@ produce JSON-RPC errors; engine refusals remain typed CLI envelopes with
 Only two tools are exposed, both annotated read-only:
 
 - `find_skill`: verbatim `task`, optional `hints`, `load`, `limit` (1–100),
-  `variant_skill_id`, `variant_placement_id` and `require_snapshot`. Uses the
+  `variant_skill_id`, `variant_placement_id`, `require_snapshot`, `project_root`
+  and `require_project_digest`. Uses the
   Snapshot preparation path then normal Find without generating a Report,
   retaining all source, path, fingerprint, content, size and ambiguity gates.
   Selectors require `load`. When `require_snapshot` is supplied, Find runs
@@ -597,7 +638,7 @@ Only two tools are exposed, both annotated read-only:
   Snapshot return the CLI refusal without an automatic Scan. Unbound Find
   refreshes only when the Snapshot readiness contract requires it.
 - `inspect_skills`: empty arguments; Check's Inventory, measured metadata
-  bytes and Top Findings, without a governance Plan.
+  bytes, changes since the previous comparable Snapshot and Top Findings.
 
 Handshake/listing do not initialize inventory state. Arguments validate before
 scanning. Results carry the CLI envelope as text JSON and `structuredContent`.

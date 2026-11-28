@@ -110,7 +110,11 @@ Show Agent coverage as it progresses, then independent Skill count, placement co
 configuration- or filesystem-drifted Snapshots trigger one read-only Scan and the compact
 Report; current Snapshots are reused. Show `scanned now` or `reused`, core
 metrics, up to three review Findings and the same Report next steps. JSON adds
-`scan_performed` and retains Snapshot/Report IDs.
+`scan_performed` and retains Snapshot/Report IDs. On the first screen, changed
+counts and a few names show additions, removals, content and link changes,
+and default exposure before and after. A first or incomparable observation
+shows its baseline status. Cached output continues to describe the same pair.
+The CLI JSON and MCP `inspect_skills` expose `changes_since_previous`.
 Finding rows retain `blocked` or `plan available` even when a narrow terminal
 shortens their titles. A leading external-link Finding asks for exact-path
 review before read permission; it never suggests an automatic fix.
@@ -187,6 +191,14 @@ stable IDs, impact counts, and next offset. Every line remains bounded at 60,
 80, and 120 columns.
 
 ### `find`
+
+Use `find --project .` to include the current project's `.agents/skills` and
+`.claude/skills` for this call. Pass `project_root` per MCP request. Omitting
+the option searches the user Snapshot. Each match identifies its contributing
+user or project placements. For a same-name conflict, inspect the variants and
+replay the chosen read action. It carries the project directory, project digest
+and user Snapshot ID so another project or changed bytes cannot silently take
+its place.
 
 Show ranked matches with Skill name, current Roster state, source, concise match
 reasons, and same-name variant count. Preserve the original task separately

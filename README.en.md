@@ -79,6 +79,8 @@ MCP offers search and diagnostics; changes still use CLI Plan, confirmation,
 Apply and Receipt. [npx packaging and Cursor configuration](docs/installation.md#optional-local-stdio-mcp)
 are provided; run `npx skillroster check` to inspect (the npm release is currently v1.9.1). Existing users can inspect Bootstrap with `setup --check --json`.
 
+On the current development branch, `skillroster find --project . --load -- "review this pull request"` searches your user Skills together with the project's `.agents/skills` and `.claude/skills`. MCP clients can pass `project_root` to each `find_skill` call. Results identify each source and require an explicit choice for conflicting copies. Switching projects reuses the user Snapshot. After another tool installs or upgrades Skills, `check` and `inspect_skills` show what changed between comparable Snapshots, including default exposure.
+
 ## The governance result at a glance
 
 On the same deterministic 120-Skill inventory, the public CLI acceptance path
