@@ -506,7 +506,8 @@ fn report_compares_only_explicit_placement_bytes_and_numbers_each_side() {
             assert_eq!(diff[side]["agent"], "claude-code");
             fixture.home(".claude/skills/fork/SKILL.md")
         };
-        assert_eq!(diff[side]["entrypoint"], json!(expected));
+        let entrypoint = diff[side]["entrypoint"].as_str().unwrap();
+        assert_eq!(Path::new(entrypoint), expected);
     }
     for line in reverse["hunks"][0]["lines"].as_array().unwrap() {
         let forward = diff["hunks"][0]["lines"]
