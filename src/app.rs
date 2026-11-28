@@ -182,7 +182,7 @@ fn run_with_context(cli: Cli, action_context: &ActionContext) -> Result<Output> 
         .with_context(|| format!("cannot secure state layout {}", state_dir.display()))?;
 
     let needs_session_evidence = match cli.command.as_ref() {
-        Some(Command::Report(args)) => args.finding.is_none(),
+        Some(Command::Report(args)) => args.finding.is_none() && args.routing_overlap.is_none(),
         Some(Command::Plan(args)) => args.show.is_none(),
         _ => false,
     };
@@ -366,6 +366,13 @@ fn run_with_context(cli: Cli, action_context: &ActionContext) -> Result<Output> 
                 args.summary,
             )?;
             ("scan", result, warnings, vec![report_action()])
+        }
+        Some(Command::Report(args)) if args.routing_overlap.is_some() => {
+            let [id, rank] = args.routing_overlap.as_deref().expect("routing selector") else {
+                bail!("--routing-overlap requires a Report ID and rank");
+            };
+            let result = inspection::routing_overlap_detail(&store, id, rank)?;
+            ("report", result, vec![], vec![])
         }
         Some(Command::Report(args)) => {
             let request = if let Some(id) = args.finding.as_deref() {
@@ -2169,6 +2176,7 @@ fn normalize_public_coverage_details(details: &mut Value) -> Result<()> {
 
 #[derive(Clone, Copy)]
 enum ReportRequest<'a> {
+    Check,
     Summary,
     Findings {
         category: Option<ReportCategory>,
@@ -2627,6 +2635,7 @@ fn report_command(
         "finding_rollups": finding_rollups,
         "category_counts": report.category_counts,
         "semantic_overlap_candidates": report.semantic_overlap_candidates,
+        "co_exposed_routing_overlap": inspection::bind_routing_overlap(&report_id, &report.co_exposed_routing_overlap)?,
         "overview": report_overview(&scan, &report),
         "files_changed": false
     });
@@ -3238,51 +3247,19 @@ fn read_only_placement_reason(
 }
 
 const SEMANTIC_COMPARISON_NAME_LIMIT: usize = 160;
-const SEMANTIC_COMPARISON_DESCRIPTION_LIMIT: usize = 512;
 const SEMANTIC_COMPARISON_METADATA_LIMIT: usize = 256;
-const SEMANTIC_COMPARISON_LIST_LIMIT: usize = 10;
-const SEMANTIC_COMPARISON_LIST_ITEM_LIMIT: usize = 160;
-
-fn bounded_semantic_text(value: &str, limit: usize) -> (String, bool) {
-    let bounded = value.chars().take(limit).collect::<String>();
-    let truncated = value.chars().count() > limit;
-    (bounded, truncated)
-}
-
-fn bounded_semantic_optional_text(value: Option<&str>, limit: usize) -> (Option<String>, bool) {
-    value
-        .map(|value| {
-            let (bounded, truncated) = bounded_semantic_text(value, limit);
-            (Some(bounded), truncated)
-        })
-        .unwrap_or((None, false))
-}
-
-fn bounded_semantic_list<'a>(
-    values: impl IntoIterator<Item = &'a str>,
-    item_limit: usize,
-    character_limit: usize,
-) -> (Vec<String>, usize, bool) {
-    let values = values.into_iter().collect::<Vec<_>>();
-    let count = values.len();
-    let mut truncated = count > item_limit;
-    let bounded = values
-        .into_iter()
-        .take(item_limit)
-        .map(|value| {
-            let (bounded, value_truncated) = bounded_semantic_text(value, character_limit);
-            truncated |= value_truncated;
-            bounded
-        })
-        .collect::<Vec<_>>();
-    (bounded, count, truncated)
-}
 
 fn add_semantic_overlap_comparison(
     object: &mut serde_json::Map<String, Value>,
     scan: &ScanResult,
     state_dir: &Path,
 ) -> Result<()> {
+    use crate::query::{
+        SEMANTIC_COMPARISON_DESCRIPTION_LIMIT, SEMANTIC_COMPARISON_LIST_ITEM_LIMIT,
+        SEMANTIC_COMPARISON_LIST_LIMIT, bounded_semantic_list, bounded_semantic_optional_text,
+        bounded_semantic_text,
+    };
+
     let kind = crate::query::finding_kind_from_stored_value(
         object.get("kind"),
         object.get("title").and_then(Value::as_str).unwrap_or(""),
@@ -3720,7 +3697,7 @@ fn continuity_placement_json(
 
 fn report_actions(result: &Value, request: ReportRequest<'_>) -> Vec<SuggestedAction> {
     match request {
-        ReportRequest::Summary => {
+        ReportRequest::Check | ReportRequest::Summary => {
             let total = result["finding_count"].as_u64().unwrap_or_default();
             let findings = result["findings"].as_array();
             let returned = findings.map_or(0, |findings| findings.len() as u64);
@@ -4326,6 +4303,11 @@ fn source_confirmation_finding_reference(
 
 fn select_report_view(report: &Value, request: ReportRequest<'_>) -> Value {
     match request {
+        ReportRequest::Check => {
+            let mut result = compact_report(report);
+            result["co_exposed_routing_overlap"] = report["co_exposed_routing_overlap"].clone();
+            result
+        }
         ReportRequest::Summary => compact_report(report),
         ReportRequest::Findings {
             category,
@@ -4333,7 +4315,14 @@ fn select_report_view(report: &Value, request: ReportRequest<'_>) -> Value {
             limit,
             offset,
         } => paged_finding_report(report, category, severity, limit, offset),
-        ReportRequest::Exhaustive | ReportRequest::Finding { .. } => report.clone(),
+        ReportRequest::Exhaustive => {
+            let mut result = report.clone();
+            if let Some(result) = result.as_object_mut() {
+                result.remove("co_exposed_routing_overlap");
+            }
+            result
+        }
+        ReportRequest::Finding { .. } => report.clone(),
     }
 }
 

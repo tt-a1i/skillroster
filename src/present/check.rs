@@ -61,6 +61,7 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
     if !groups.is_empty() {
         group_review(&value["group_review"], groups, lines, width);
     }
+    routing_overlap(&value["co_exposed_routing_overlap"], lines, width);
     if let Some(roots) = value["project_local_skill_roots"]
         .as_array()
         .filter(|roots| !roots.is_empty())
@@ -204,31 +205,218 @@ fn group_review(review: &Value, groups: &[Value], lines: &mut Vec<String>, width
                 status,
             )
         };
-        let mut row = vec![middle_truncate(&name, width.saturating_sub(8)), count];
-        row.extend(if agents.is_empty() {
-            vec!["source-only".to_owned()]
-        } else {
-            agents.chunks(3).map(|chunk| chunk.join(", ")).collect()
-        });
-        row.push(detail.to_owned());
-        lines.extend(wrap_group_row(&row, width));
+        let name = middle_truncate(&name, width.saturating_sub(8));
+        let mut line = format!("  {name}");
+        append_group_part(lines, &mut line, " · ", &count, width);
+        if agents.is_empty() {
+            append_group_part(lines, &mut line, " · ", "source-only", width);
+        }
+        for (index, agent) in agents.iter().enumerate() {
+            let separator = if index == 0 { " · " } else { " " };
+            let item = if index + 1 == agents.len() {
+                agent.to_string()
+            } else {
+                format!("{agent},")
+            };
+            append_group_part(lines, &mut line, separator, &item, width);
+        }
+        append_group_part(lines, &mut line, " · ", detail, width);
+        lines.push(line);
     }
 }
 
-fn wrap_group_row(items: &[String], width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut line = format!("  {}", items[0]);
-    for item in &items[1..] {
-        if display_width(&line) + 3 + display_width(item) <= width {
-            line.push_str(" · ");
-            line.push_str(item);
-        } else {
-            rows.push(line);
-            line = format!("    {item}");
+fn append_group_part(
+    lines: &mut Vec<String>,
+    line: &mut String,
+    separator: &str,
+    item: &str,
+    width: usize,
+) {
+    if display_width(line) + display_width(separator) + display_width(item) > width {
+        lines.push(std::mem::replace(line, "    ".into()));
+        line.push_str(separator.trim_start());
+    } else {
+        line.push_str(separator);
+    }
+    line.push_str(item);
+}
+
+fn routing_overlap(overlap: &Value, lines: &mut Vec<String>, width: usize) {
+    let Some(pair) = overlap["items"].as_array().and_then(|items| items.first()) else {
+        return;
+    };
+    let agents = pair["common_agents"]
+        .as_array()
+        .expect("ranked pair Agents");
+    let first_agent = core_agent_label(agents[0].as_str().unwrap_or_default());
+    let extra = if agents.len() > 1 {
+        format!(" +{}", agents.len() - 1)
+    } else {
+        String::new()
+    };
+    let prefix = format!(
+        "Routing overlap · 1 of {} pairs · ",
+        text(overlap, "candidate_count")
+    );
+    let suffix = format!(" · {first_agent}{extra}");
+    let left = terminal_text(&text(&pair["left"], "name"));
+    let right = terminal_text(&text(&pair["right"], "name"));
+    let budget = width.saturating_sub(display_width(&prefix) + display_width(&suffix) + 3);
+    let left_budget = display_width(&left).min(budget - display_width(&right).min(budget / 2));
+    lines.push(format!(
+        "{prefix}{} ↔ {}{suffix}",
+        middle_truncate(&left, left_budget),
+        middle_truncate(&right, budget - left_budget)
+    ));
+
+    let mut argv = pair["detail_argv"].clone();
+    if argv.as_array().is_some_and(|args| args.len() == 5) {
+        // Use the installed command for a plain invocation. Scoped actions
+        // retain the exact executable and arguments for reliable replay.
+        argv[0] = "skillroster".into();
+    }
+    command_hint(lines, " ", &argv, Some(width));
+}
+
+pub(super) fn routing_overlap_detail(
+    value: &Value,
+    pair: &Value,
+    lines: &mut Vec<String>,
+    width: usize,
+) {
+    let basis = &pair["basis"];
+    lines.push(format!("Routing overlap · pair {}", text(pair, "rank")));
+    fact_items(
+        lines,
+        "Jaccard",
+        vec![
+            format!("{:.2}", basis["score"].as_f64().unwrap_or_default()),
+            format!(
+                "{} shared / {} total",
+                text(basis, "intersection_count"),
+                text(basis, "union_count")
+            ),
+        ],
+        width,
+    );
+    lines.push(format!("Report: {}", text(value, "report_id")));
+    let agents = strings(&pair["common_agents"])
+        .map(core_agent_label)
+        .collect::<Vec<_>>();
+    detail_text(lines, "Common Agents", &agents.join(", "), false, width);
+    let terms = strings(&basis["shared_terms"])
+        .collect::<Vec<_>>()
+        .join(", ");
+    detail_text(
+        lines,
+        "Shared routing terms",
+        &terms,
+        basis["shared_terms_truncated"] == true,
+        width,
+    );
+    for key in ["left", "right"] {
+        let side = &pair[key];
+        lines.push(String::new());
+        let label = if key == "left" { "Left" } else { "Right" };
+        detail_text(lines, label, &text(side, "name"), false, width);
+        detail_text(
+            lines,
+            "Description",
+            side["description"].as_str().unwrap_or("none"),
+            side["description_truncated"] == true,
+            width,
+        );
+        let triggers = strings(&side["triggers"]).collect::<Vec<_>>().join(", ");
+        detail_text(
+            lines,
+            "Declared triggers",
+            if triggers.is_empty() {
+                "none"
+            } else {
+                &triggers
+            },
+            side["triggers_truncated"] == true,
+            width,
+        );
+        fact_items(
+            lines,
+            "Frontmatter on disk",
+            vec![
+                format!("{} B known", text(side, "exposed_frontmatter_bytes")),
+                format!(
+                    "{} unknown",
+                    text(side, "frontmatter_unknown_placement_count")
+                ),
+                format!("{} placements", text(side, "exposed_placement_count")),
+            ],
+            width,
+        );
+        for exposure in side["exposure_by_agent"].as_array().into_iter().flatten() {
+            let modes = strings(&exposure["basis"])
+                .map(|mode| match mode {
+                    "name-only" => "name-only (name listed)",
+                    "directory_discovery" => "directory discovery",
+                    _ => mode,
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let agent = text(exposure, "agent");
+            detail_text(lines, core_agent_label(&agent), &modes, false, width);
+        }
+        let usage = side["observed_usage"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if usage.is_empty() {
+            fact(lines, "Usage", "No observed signals");
+        }
+        for event in usage {
+            let agent = text(event, "agent");
+            let stages = strings(&event["stages"]).collect::<Vec<_>>().join(", ");
+            detail_text(
+                lines,
+                &format!("{} usage", core_agent_label(&agent)),
+                &stages,
+                false,
+                width,
+            );
         }
     }
-    rows.push(line);
-    rows
+    lines.push(String::new());
+    lines.push("Scope: local listing. Runtime matching is unobserved.".into());
+    lines.push("Usage observations apply to the Skill across copies.".into());
+    if value["session_sampling_deferred"] == true {
+        lines.push("Session sampling was deferred for this Snapshot.".into());
+    }
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn detail_text(lines: &mut Vec<String>, label: &str, value: &str, truncated: bool, width: usize) {
+    let mut value = terminal_text(value);
+    if truncated {
+        value.push_str(" [truncated]");
+    }
+    let mut remaining = value.as_str();
+    let mut label = label;
+    let budget = width.saturating_sub(25).max(2);
+    while display_width(remaining) > budget {
+        let head = take_width(remaining, budget, false);
+        let end = head
+            .rfind(' ')
+            .filter(|&index| index > 0)
+            .unwrap_or(head.len());
+        fact(lines, label, &remaining[..end]);
+        remaining = remaining[end..].trim_start();
+        label = "";
+    }
+    fact(lines, label, remaining);
 }
 
 fn changes_since_previous(changes: &Value, lines: &mut Vec<String>, width: usize) {
@@ -367,6 +555,121 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn overlap_preview_keeps_two_lines_at_eighty_columns_and_preserves_group_navigation() {
+        let report_id = "report_01K00000000000000000000000";
+        let value = json!({
+            "report_id": report_id,
+            "group_review": {
+                "exact_duplicate_group_count": 1,
+                "items": [{
+                    "kind": "exact_duplicate_placements", "name": "agents-sdk", "physical_source_count": 4,
+                    "affected_agents": ["gemini-cli", "github-copilot", "hermes", "opencode"],
+                    "actionability": "plan_available",
+                    "detail_argv": ["skillroster", "report", "--finding", "finding_fixture"]
+                }]
+            },
+            "co_exposed_routing_overlap": {
+                "candidate_count": 8,
+                "items": [{
+                    "rank": 1,
+                    "left": {"name": "測試".repeat(40) + "\u{1b}"},
+                    "right": {"name": "another-".repeat(25)},
+                    "common_agents": ["codex", "cursor", "hermes", "opencode", "pi"],
+                    "detail_argv": ["/custom/bin/skillroster", "report", "--routing-overlap", report_id, "1"]
+                }]
+            }
+        });
+        for width in [60, 80, 120] {
+            let mut lines = Vec::new();
+            render(&value, &mut lines, width);
+            let output = lines.join("\n");
+            assert!(
+                lines.iter().all(|line| display_width(line) <= width),
+                "{width}: {output}"
+            );
+            assert!(!output.contains('\u{1b}'));
+            let first = lines
+                .iter()
+                .position(|line| line.starts_with("Routing overlap"))
+                .unwrap();
+            assert!(lines[first].contains("1 of 8 pairs"));
+            assert!(lines[first].ends_with("Codex +4"));
+            let groups = lines[..first].join(" ");
+            let groups = groups.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                groups.contains(
+                    "agents-sdk · 4 sources · Gemini, Copilot, Hermes, OpenCode · plan available"
+                ),
+                "{groups}"
+            );
+            assert!(output.contains("--finding finding_fixture"));
+            if width >= 80 {
+                assert!(lines[first + 1].starts_with("  skillroster report --routing-overlap "));
+                assert!(lines[first + 1].ends_with(&format!("{report_id} 1")));
+                assert!(lines[first + 2].starts_with("Scope"));
+                assert!(lines[..first].iter().any(|line| line == "  agents-sdk · 4 sources · Gemini, Copilot, Hermes, OpenCode · plan available"));
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_detail_renders_bounded_terminal_safe_snapshot_facts() {
+        let left = json!({
+            "name":"diagram \u{1b}layout",
+            "description":"Description ".repeat(37),
+            "description_truncated":true,
+            "triggers":["draw ".repeat(28)],
+            "triggers_truncated":true,
+            "exposed_placement_count": 2,
+            "exposed_frontmatter_bytes": 0,
+            "frontmatter_unknown_placement_count": 1,
+            "exposure_by_agent":[{"agent":"claude-code","basis":["name-only"]}],
+            "observed_usage":[{"agent":"claude-code","stages":["matched","loaded","applied","outcome"]}]
+        });
+        let mut right = left.clone();
+        right["name"] = json!("map");
+        right["observed_usage"] = json!([]);
+        let value = json!({
+            "report_id":"report_01K00000000000000000000000",
+            "session_sampling_deferred":true,
+            "pair":{"rank":1,"common_agents":["claude-code"],
+                "basis":{"score":0.71234,"intersection_count":71234,"union_count":100000,
+                    "shared_terms":["routing", "測".repeat(64)],"shared_terms_truncated":true},
+                "left":left,"right":right
+            }
+        });
+        for width in [60, 80, 120] {
+            let output = super::super::render(
+                "report",
+                &value,
+                RenderOptions {
+                    width,
+                    styled: false,
+                },
+            );
+            assert!(
+                output.lines().all(|line| display_width(line) <= width),
+                "{width}: {output}"
+            );
+            for expected in [
+                "Declared triggers",
+                "Jaccard",
+                "0.71",
+                "No observed signals",
+                "name-only (name listed)",
+                "0 B known",
+                "1 unknown",
+                "matched, loaded",
+                "Session sampling was deferred",
+                "[truncated]",
+            ] {
+                assert!(output.contains(expected), "{width}: {output}");
+            }
+            assert!(!output.contains('\u{1b}'));
+        }
+    }
+
+    #[test]
     fn check_keeps_metrics_scope_and_three_findings_in_a_compact_plain_view() {
         let value = json!({
             "scan_performed":true, "skill_count":60, "placement_count":60, "default_exposure":60,
@@ -410,6 +713,7 @@ mod tests {
                 assert!(output.contains(expected), "{expected}: {output}");
             }
             assert!(!output.contains('\u{1b}'));
+            assert!(!output.contains("Routing overlap"));
         }
     }
 }

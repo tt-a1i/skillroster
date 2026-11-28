@@ -437,6 +437,10 @@ fn scan(value: &Value, lines: &mut Vec<String>, width: usize) {
 }
 
 fn report(value: &Value, lines: &mut Vec<String>, width: usize) {
+    if let Some(pair) = value.get("pair") {
+        check::routing_overlap_detail(value, pair, lines, width);
+        return;
+    }
     if value.get("id").and_then(Value::as_str).is_some()
         && value.get("title").and_then(Value::as_str).is_some()
     {
@@ -1001,8 +1005,40 @@ fn difference_label(scope: &Value) -> &'static str {
 }
 
 fn finding_diff(diff: &Value, lines: &mut Vec<String>, width: usize) {
-    lines.push(format!("Left: {}", text(diff, "left_placement_id")));
-    lines.push(format!("Right: {}", text(diff, "right_placement_id")));
+    let digest = |key| {
+        let id = diff[key].as_str().unwrap_or_default();
+        id.strip_prefix("placement_").unwrap_or(id)
+    };
+    let left = digest("left_placement_id");
+    let right = digest("right_placement_id");
+    let short_length = 12.max(
+        left.chars()
+            .zip(right.chars())
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1,
+    );
+    for (side, label, id) in [("left", "Left  (-)", left), ("right", "Right (+)", right)] {
+        let agent = diff[side]["agent"]
+            .as_str()
+            .map_or("Source only", core_agent_label);
+        let prefix = format!("{label}  {agent:<6} · ");
+        let path = terminal_text(&text(&diff[side], "entrypoint"));
+        let budget = width.saturating_sub(display_width(&prefix));
+        let path = if display_width(&path) <= budget {
+            path
+        } else {
+            let tail = (budget / 2).max("SKILL.md".len());
+            format!(
+                "{}…{}",
+                take_width(&path, budget.saturating_sub(tail + 1), false),
+                take_width(&path, tail, true)
+            )
+        };
+        lines.push(format!("{prefix}{path}"));
+        let short_id = id.chars().take(short_length).collect::<String>();
+        lines.push(format!("           placement_{short_id}"));
+    }
     match diff["state"].as_str() {
         Some("supporting_package_files") => {
             lines.push("Same SKILL.md · supporting files differ.".into());
@@ -1048,6 +1084,50 @@ fn finding_diff(diff: &Value, lines: &mut Vec<String>, width: usize) {
             }
             if diff["truncated"] == true || clipped {
                 lines.push(notice.into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn diff_headers_keep_endpoints_direction_and_distinct_ids_at_each_width() {
+    let long_path = format!("/root/{}\u{1b}/fork/SKILL.md", "長いdirname/".repeat(12));
+    for state in [
+        "entrypoint_content",
+        "supporting_package_files",
+        "identical_package",
+    ] {
+        for width in [60, 80, 120] {
+            for reversed in [false, true] {
+                let codex = serde_json::json!({"agent":"codex","entrypoint":long_path});
+                let source = serde_json::json!({"agent":null,"entrypoint":"/source/SKILL.md"});
+                let codex_id = "placement_1234567890ab000";
+                let source_id = "placement_1234567890ab100";
+                let (left, right, left_id, right_id) = if reversed {
+                    (source, codex, source_id, codex_id)
+                } else {
+                    (codex, source, codex_id, source_id)
+                };
+                let diff = serde_json::json!({
+                    "left":left,"right":right,"left_placement_id":left_id,"right_placement_id":right_id,
+                    "state":state,"hunks":[{"left_start_line":1,"right_start_line":1,
+                        "lines":[{"marker":"-","text":"old","has_newline":true},{"marker":"+","text":"new","has_newline":true}]}]
+                });
+                let mut lines = Vec::new();
+                finding_diff(&diff, &mut lines, width);
+                assert!(lines[0].starts_with("Left  (-)"));
+                assert!(lines[2].starts_with("Right (+)"));
+                assert!(
+                    lines.iter().all(|line| display_width(line) <= width),
+                    "{lines:?}"
+                );
+                assert!(lines.iter().all(|line| !line.contains('\u{1b}')));
+                assert!(lines[0].ends_with("SKILL.md") && lines[2].ends_with("SKILL.md"));
+                let (codex_line, source_line) = if reversed { (2, 0) } else { (0, 2) };
+                assert!(lines[codex_line].contains("Codex") && lines[codex_line].contains('…'));
+                assert!(lines[source_line].contains("Source only · /source/SKILL.md"));
+                assert!(lines[1].ends_with(&left_id[..23]) && lines[3].ends_with(&right_id[..23]));
             }
         }
     }

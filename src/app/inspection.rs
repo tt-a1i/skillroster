@@ -95,10 +95,10 @@ pub(super) fn read_command(
             return command_output(action_context, state_dir, "find", result, warnings, actions);
         }
         let mut report =
-            match cached_report(&store, &id, &snapshot, ReportRequest::Summary, exclusive)? {
+            match cached_report(&store, &id, &snapshot, ReportRequest::Check, exclusive)? {
                 Some(report) => report,
                 None if !exclusive => continue,
-                None => report_command(&store, state_dir, ReportRequest::Summary)?,
+                None => report_command(&store, state_dir, ReportRequest::Check)?,
             };
         let actions = check_actions(&report);
         report["scan_performed"] = json!(scanned);
@@ -119,7 +119,7 @@ pub(super) fn read_command(
 }
 
 fn check_actions(report: &Value) -> Vec<SuggestedAction> {
-    let mut actions = report_actions(report, ReportRequest::Summary);
+    let mut actions = report_actions(report, ReportRequest::Check);
     if let Some(id) = report
         .pointer("/group_review/items/0/finding_id")
         .and_then(Value::as_str)
@@ -348,6 +348,82 @@ impl ScanScope {
     }
 }
 
+pub(super) fn bind_routing_overlap(
+    id: &ReportId,
+    overlap: &crate::query::routing_overlap::RoutingOverlap,
+) -> Result<Value> {
+    let mut overlap = serde_json::to_value(overlap)?;
+    for item in overlap["items"].as_array_mut().expect("ranked pairs") {
+        item["detail_argv"] = json!([
+            "skillroster",
+            "report",
+            "--routing-overlap",
+            id,
+            item["rank"].to_string()
+        ]);
+    }
+    Ok(overlap)
+}
+
+fn backfill_routing_overlap(store: &StateStore, id: &ReportId, scan: &ScanResult) -> Result<Value> {
+    let overlap = bind_routing_overlap(id, &crate::query::co_exposed_routing_overlap(scan))?;
+    store.save_report_routing_overlap(id, &overlap)?;
+    Ok(overlap)
+}
+
+/// The report command holds the exclusive state lock for legacy backfill.
+pub(super) fn routing_overlap_detail(store: &StateStore, id: &str, rank: &str) -> Result<Value> {
+    let id = ReportId::parse(id.to_owned())?;
+    let rank = rank
+        .parse::<usize>()
+        .ok()
+        .filter(|&rank| rank > 0)
+        .ok_or_else(|| anyhow!("Routing overlap rank must be a positive integer"))?;
+    let report = store
+        .get_report(&id)?
+        .ok_or_else(|| anyhow!("Report {id} does not exist or is no longer retained"))?;
+    let missing_snapshot = || anyhow!("Snapshot {} is no longer retained", report.scan_id);
+    let (scan, overlap) = if report.summary["co_exposed_routing_overlap"].is_object() {
+        let scan = store
+            .scan_metadata(&report.scan_id)?
+            .ok_or_else(missing_snapshot)?;
+        (scan, report.summary["co_exposed_routing_overlap"].clone())
+    } else {
+        let scan: ScanResult = store
+            .scan_payload(&report.scan_id)?
+            .ok_or_else(missing_snapshot)?;
+        if scan.content_identity_algorithm.as_deref() != Some(scan::CONTENT_IDENTITY_ALGORITHM) {
+            bail!(
+                "Snapshot {} has no current content identity evidence for routing overlap",
+                report.scan_id
+            );
+        }
+        let overlap = backfill_routing_overlap(store, &id, &scan)?;
+        (scan, overlap)
+    };
+    let items = overlap["items"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Report {id} has an invalid routing overlap ranking"))?;
+    let mut pair = items
+        .get(rank - 1)
+        .cloned()
+        .filter(|pair| pair["rank"] == rank)
+        .ok_or_else(|| {
+            anyhow!(
+                "Routing overlap rank {rank} is out of range for Report {id} ({} pairs returned)",
+                items.len()
+            )
+        })?;
+    crate::query::routing_overlap::add_detail(&scan, &mut pair)?;
+    Ok(json!({
+        "report_id": id,
+        "snapshot_id": report.scan_id,
+        "pair": pair,
+        "session_sampling_deferred": scan.session_sampling_deferred,
+        "files_changed": false,
+    }))
+}
+
 pub(super) fn cached_report(
     store: &StateStore,
     scan_id: &ScanId,
@@ -371,14 +447,20 @@ pub(super) fn cached_report(
                 || existing.summary["hermes_visibility"].is_object())
         {
             let mut report = existing.summary;
+            let needs_routing_overlap = matches!(request, ReportRequest::Check)
+                && !report["co_exposed_routing_overlap"].is_object();
+            if !exclusive && (!report["group_review"].is_object() || needs_routing_overlap) {
+                return Ok(None);
+            }
             if !report["group_review"].is_object() {
-                if !exclusive {
-                    return Ok(None);
-                }
                 let findings = report["findings"].as_array().expect("validated Report");
                 let group_review = crate::query::group_review::summarize(scan, findings);
                 store.save_report_group_review(&existing.id, &group_review)?;
                 report["group_review"] = group_review;
+            }
+            if needs_routing_overlap {
+                report["co_exposed_routing_overlap"] =
+                    backfill_routing_overlap(store, &existing.id, scan)?;
             }
             report["shared_adoption"] = json!(shared_adoption::guidance(scan, scan_id));
             restore_inferred_exposure_ids(&mut report, scan, scan_id, request)?;

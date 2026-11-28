@@ -493,6 +493,30 @@ fn report_compares_only_explicit_placement_bytes_and_numbers_each_side() {
     let diff = &compared["entrypoint_diff"];
     assert_eq!(diff["left_placement_id"], left);
     assert_eq!(diff["right_placement_id"], right);
+    let swapped = fixture.json(&["report", "--finding", id, "--diff", right, left, "--json"]);
+    let reverse = &swapped["entrypoint_diff"];
+    assert_eq!(reverse["left"], diff["right"]);
+    assert_eq!(reverse["right"], diff["left"]);
+    assert_eq!(reverse["left_placement_id"], right);
+    assert_eq!(reverse["right_placement_id"], left);
+    for side in ["left", "right"] {
+        let expected = if diff[side]["agent"] == "codex" {
+            fixture.home(".codex/skills/fork/SKILL.md")
+        } else {
+            assert_eq!(diff[side]["agent"], "claude-code");
+            fixture.home(".claude/skills/fork/SKILL.md")
+        };
+        assert_eq!(diff[side]["entrypoint"], json!(expected));
+    }
+    for line in reverse["hunks"][0]["lines"].as_array().unwrap() {
+        let forward = diff["hunks"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|forward| forward["text"] == line["text"])
+            .unwrap();
+        assert_ne!(line["marker"], forward["marker"]);
+    }
     assert_eq!(diff["state"], "entrypoint_content");
     assert_eq!(diff["truncated"], false);
     assert_eq!(diff["hunks"][0]["left_start_line"], 5);
@@ -707,7 +731,10 @@ fn report_diff_enforces_each_transport_limit() {
                 .sum::<usize>(),
             max_lines
         );
-        assert!(serde_json::to_vec(diff).unwrap().len() <= 8 * 1024);
+        let mut preview = diff.as_object().unwrap().clone();
+        preview.remove("left");
+        preview.remove("right");
+        assert!(serde_json::to_vec(&preview).unwrap().len() <= 8 * 1024);
     }
 }
 
@@ -715,6 +742,26 @@ fn report_diff_enforces_each_transport_limit() {
 fn report_and_plan_options_require_an_unambiguous_selector() {
     let fixture = Fixture::new();
     for args in [
+        vec![
+            "report",
+            "--routing-overlap",
+            "report",
+            "1",
+            "--finding",
+            "id",
+        ],
+        vec!["report", "--routing-overlap", "report", "1", "--summary"],
+        vec!["report", "--routing-overlap", "report", "1", "--findings"],
+        vec!["report", "--routing-overlap", "report", "1", "--full"],
+        vec!["report", "--routing-overlap", "report", "1", "--limit", "1"],
+        vec![
+            "report",
+            "--routing-overlap",
+            "report",
+            "1",
+            "--offset",
+            "0",
+        ],
         vec!["report", "--diff", "one", "two"],
         vec!["report", "--finding", "id", "--diff", "one"],
         vec![
@@ -929,4 +976,181 @@ fn keep_placement_rejects_an_exact_subset_of_a_declared_skill() {
     let out = String::from_utf8(output.stdout).unwrap();
     assert!(out.contains("does not cover every placement"), "{out}");
     assert_eq!(fixture.json(&["status", "--json"])["pending_plan_count"], 0);
+}
+
+#[test]
+fn routing_overlap_drilldowns_bind_the_report_and_reuse_the_backfilled_ranking() {
+    let fixture = Fixture::new();
+    let shared = "sequence graph render flowchart topology schema export layout legend arrow node edge swimlane blueprint";
+    for name in ["outline", "sketch", "map", "visualize"] {
+        let directory = fixture.home(&format!(".codex/skills/{name}"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Draw architecture diagrams\ntriggers: [draw]\n---\n{shared}\n"),
+        )
+        .unwrap();
+    }
+    let first = fixture.check();
+    for args in [
+        ["report", "--summary", "--json"],
+        ["report", "--full", "--json"],
+    ] {
+        assert!(
+            fixture
+                .json(&args)
+                .get("co_exposed_routing_overlap")
+                .is_none()
+        );
+    }
+    let overlap = &first["co_exposed_routing_overlap"];
+    assert_eq!(overlap["candidate_count"], 6);
+    assert_eq!(overlap["returned_count"], 3);
+    assert_eq!(overlap["truncated"], true);
+    assert_eq!(overlap["items"][0]["basis"]["intersection_count"], 20);
+    assert_eq!(overlap["items"][0]["basis"]["union_count"], 22);
+    let cached_wire = fixture
+        .command()
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
+    assert!(cached_wire.status.success());
+    assert!(
+        String::from_utf8(cached_wire.stdout)
+            .unwrap()
+            .contains("\"score\":0.9090909090909091")
+    );
+
+    let replay = |item: &Value| {
+        let argv = item["detail_argv"].as_array().unwrap();
+        assert!(argv.contains(&json!(fixture.home(""))));
+        assert!(argv.contains(&json!(fixture.temp.path().join("state"))));
+        let output = Command::new(argv[0].as_str().unwrap())
+            .args(argv[1..].iter().map(|arg| arg.as_str().unwrap()))
+            .arg("--json")
+            .current_dir(fixture.temp.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let detail: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(detail["suggested_actions"].as_array().unwrap().is_empty());
+        let detail = &detail["result"];
+        assert_eq!(detail["report_id"], first["report_id"]);
+        assert_eq!(detail["snapshot_id"], first["snapshot_id"]);
+        assert_eq!(detail["files_changed"], false);
+        let pair = &detail["pair"];
+        for key in ["rank", "common_agents", "basis", "detail_argv"] {
+            assert_eq!(pair[key], item[key]);
+        }
+        for key in ["left", "right"] {
+            for (field, value) in item[key].as_object().unwrap() {
+                assert_eq!(pair[key][field], *value);
+            }
+            assert_eq!(pair[key]["description"], "Draw architecture diagrams");
+            assert_eq!(pair[key]["triggers"], json!(["draw"]));
+            assert_eq!(
+                pair[key]["exposure_by_agent"],
+                json!([{"agent":"codex","basis":["on"]}])
+            );
+        }
+        assert!(
+            pair["basis"]["shared_terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("topology"))
+        );
+    };
+    for item in overlap["items"].as_array().unwrap() {
+        replay(item);
+    }
+    let report_id = first["report_id"].as_str().unwrap();
+    for (id, rank, message) in [
+        (report_id, "4", "out of range"),
+        (report_id, "0", "positive integer"),
+        (
+            "report_01K00000000000000000000000",
+            "1",
+            "does not exist or is no longer retained",
+        ),
+    ] {
+        let bad = fixture
+            .command()
+            .args(["report", "--routing-overlap", id, rank, "--json"])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        assert!(String::from_utf8(bad.stdout).unwrap().contains(message));
+    }
+
+    let db = rusqlite::Connection::open(fixture.temp.path().join("state/skillroster.db")).unwrap();
+    let counts = || {
+        db.query_row("SELECT (SELECT count(*) FROM scans), (SELECT count(*) FROM reports), (SELECT count(*) FROM findings)", [], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?))
+        }).unwrap()
+    };
+    let before = counts();
+    db.execute(
+        "UPDATE reports SET summary_json = json_remove(summary_json, '$.co_exposed_routing_overlap') WHERE id = ?1",
+        [report_id],
+    ).unwrap();
+    let mcp = fixture.inspect();
+    assert_eq!(mcp["scan_performed"], false);
+    for key in [
+        "snapshot_id",
+        "report_id",
+        "findings",
+        "semantic_overlap_candidates",
+        "co_exposed_routing_overlap",
+    ] {
+        assert_eq!(mcp[key], first[key], "{key}");
+    }
+    assert_eq!(counts(), before);
+    let persisted: String = db.query_row(
+        "SELECT json_type(summary_json, '$.co_exposed_routing_overlap') FROM reports WHERE id = ?1",
+        [report_id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(persisted, "object");
+
+    // Make re-pairing observably wrong and rewriting the cached result fail.
+    // The Snapshot input has already been indexed, and its disk metadata stays the same.
+    db.execute(
+        "CREATE TEMP TABLE original_bodies AS SELECT * FROM skill_bodies",
+        [],
+    )
+    .unwrap();
+    db.execute("UPDATE skill_bodies SET normalized_text = ''", [])
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER prevent_report_rewrite BEFORE UPDATE OF summary_json ON reports
+         BEGIN SELECT RAISE(ABORT, 'cached Report was rewritten'); END;",
+    )
+    .unwrap();
+    assert_eq!(fixture.check(), mcp);
+    db.execute_batch(
+        "DROP TRIGGER prevent_report_rewrite;
+         UPDATE skill_bodies SET normalized_text = (SELECT normalized_text FROM original_bodies WHERE original_bodies.digest = skill_bodies.digest);
+         DROP TABLE original_bodies;",
+    ).unwrap();
+
+    fixture.skill(".codex/skills/new", "new", shared);
+    let newer = fixture.check();
+    assert_ne!(newer["report_id"], first["report_id"]);
+    assert_ne!(newer["snapshot_id"], first["snapshot_id"]);
+    db.execute(
+        "UPDATE reports SET summary_json = json_remove(summary_json, '$.co_exposed_routing_overlap') WHERE id = ?1",
+        [report_id],
+    ).unwrap();
+    fs::write(
+        fixture.home(".codex/config.toml"),
+        "# Live configuration drift
+",
+    )
+    .unwrap();
+    replay(&overlap["items"][0]);
+
+    db.execute("DELETE FROM skill_bodies", []).unwrap();
+    for item in overlap["items"].as_array().unwrap() {
+        replay(item);
+    }
 }

@@ -140,6 +140,7 @@ impl ActionContext {
             "report" | "check" => {
                 for (pointer, key) in [
                     ("/group_review/items", "detail_argv"),
+                    ("/co_exposed_routing_overlap/items", "detail_argv"),
                     ("/planning/keep_placement_choices", "preview_argv"),
                 ] {
                     for item in result
@@ -152,6 +153,9 @@ impl ActionContext {
                             self.apply_json_argv(argv);
                         }
                     }
+                }
+                if let Some(argv) = result.pointer_mut("/pair/detail_argv") {
+                    self.apply_json_argv(argv);
                 }
                 if let Some(argv) = result.pointer_mut("/resolution/diff_argv") {
                     self.apply_json_argv(argv);

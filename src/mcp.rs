@@ -167,7 +167,7 @@ fn tools() -> Value {
         },
         {
             "name":"inspect_skills",
-            "description":"Inspect installed Skills, forks, duplicates, and changes. Returns read-only local inventory, measured default-exposed metadata, named groups (group_review), changes_since_previous, and up to three review Findings. Refreshes missing or invalidated/configuration-drifted Snapshots. Counts describe observed local files, not runtime tokens or Skill usefulness.",
+            "description":"Inspect installed Skills, forks, duplicates, and changes. Returns read-only local inventory, measured default-exposed metadata, named groups (group_review), changes_since_previous, co_exposed_routing_overlap, and up to three review Findings. Refreshes missing or invalidated/configuration-drifted Snapshots. Counts describe observed local files, not runtime tokens or Skill usefulness.",
             "inputSchema":{"type":"object", "properties":{}, "additionalProperties":false},
             "annotations":annotations
         }

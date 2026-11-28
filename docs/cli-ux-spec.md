@@ -119,6 +119,16 @@ The CLI JSON and MCP `inspect_skills` expose `changes_since_previous` and
 or exact-duplicate groups with their Agents, variant or physical-source count,
 and difference scope or planning status. The first Next command opens the
 first named Finding.
+Within a Skill group, separate Agents with commas and fields with middle
+dots. At a narrow width, indent the continuation and preserve the comma when
+wrapping the Agent list.
+
+After Skill groups, show one routing overlap pair and its
+`skillroster report --routing-overlap REPORT_ID 1` command. Omit both lines
+when the list is empty. At 80 columns, a default invocation takes two lines.
+Shorten long names by display width and show the first common Agent plus the
+number of additional Agents. Keep the original Skill group Next command.
+JSON and MCP return up to three ranked pairs in `co_exposed_routing_overlap`.
 Finding rows retain `blocked` or `plan available` even when a narrow terminal
 shortens their titles. A leading external-link Finding asks for exact-path
 review before read permission; it never suggests an automatic fix.
@@ -184,12 +194,24 @@ per-Agent selection preview and the semantic `finding_roster_changes` shape;
 complete placement and Roster changes remain CLI-owned. An escaping-link Finding returns observed targets and a required
 trust decision instead of a Plan suggestion.
 
+`report --routing-overlap REPORT_ID RANK [--json]` opens the ranked pair
+in the specified Report. Show both names, descriptions and declared
+triggers, bytes and unknown counts, local listing basis by common Agent,
+observed usage stages, Jaccard score, and shared routing terms. Label Claude
+Code's `name-only` as name listing. Show “No observed signals” for an empty
+usage list. Usage observations belong to the logical Skill across copies.
+The command reads frozen Report and Snapshot facts. A missing Report or rank
+returns an error.
+
 Same-name detail shows each variant's Agents, entrypoint paths, and Placement
 IDs. Two comparable variants with different entrypoints offer a copyable
 `report --finding ID --diff LEFT RIGHT` command. Larger groups list IDs for
-explicit selection. Diff output shows bounded, numbered additions and removals,
-or identifies a package difference outside the entrypoint when both entrypoints
-match. A failed check on either side returns an error before showing content.
+explicit selection. Diff output always shows the left removal and right
+addition endpoints in the requested order, with Agent or Source only, path
+ending in `SKILL.md`, and a Placement ID shortened to at least 12 digest
+characters. JSON keeps the complete paths and IDs. The body shows bounded,
+numbered changes, supporting package differences, or identical content. A
+failed check on either side returns an error before showing content.
 Exact-duplicate detail lists eligible originals in path order and offers
 `plan --finding ID --keep-placement PLACEMENT_ID` for each displayed source.
 

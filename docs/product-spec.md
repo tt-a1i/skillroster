@@ -671,8 +671,10 @@ omitted rows. Top-level `report --full` remains an unpaged exhaustive export.
 `report --finding ID --diff LEFT RIGHT` compares two explicitly chosen
 Placement IDs from the Finding. Both entrypoints must pass existing permission,
 path, package fingerprint, digest, UTF-8, and 128 KiB load checks before
-either appears in output. The optional `entrypoint_diff` JSON contains numbered
-hunks with at most three hunks, 40 changed lines, and 8 KiB. Identical entrypoints
+either appears in output. The optional `entrypoint_diff` JSON includes both
+Placement IDs and each side's Agent and full entrypoint path in request
+order. The numbered preview is bounded to three hunks, 40 changed lines,
+and 8 KiB. Identical entrypoints
 with different package fingerprints report a supporting-file difference.
 Ordinary summary and detail views carry metadata only.
 
@@ -1095,6 +1097,51 @@ The additive `overview` reports `inventory_empty`, `no_review_items`, or
 `review_available`, counts informational/review Findings, and scopes the result
 to known and explicit Skill roots. All informational Findings remain in full
 and paged views. Unknown usage never establishes that a Skill is unused.
+
+`check --json` and the empty-argument MCP `inspect_skills` return
+`co_exposed_routing_overlap`. The object contains `candidate_count`,
+`returned_count`, `truncated`, and `items`, including for an empty result.
+It uses the same candidate traversal and scoring version as the global
+semantic-overlap Findings. Each pair has different logical Skill IDs,
+normalized names, and content digests, with at least three shared routing
+terms and Jaccard of at least 0.45. Shared routing terms include terms from
+normalized entrypoint text. The separate declared trigger list comes from
+frontmatter.
+
+Both Skills must have locally listed Placements on at least one common
+Agent. A qualifying Placement has default exposure, a verified entrypoint
+digest and the scoring Skill's logical ID and nonempty content identity
+digest. Claude Code requires a final `on` or `name-only` record consistent
+with the Placement's content and frozen local overrides. Codex and Hermes
+require a native `on` record. The other five Agents use directory
+discovery. Source-only Placements and missing or unknown native policy
+provide no qualifying evidence. Runtime matching remains unobserved.
+
+Each unordered pair counts once. Keep at most three, ordered by common
+Agent count and unrounded Jaccard descending, then by the canonical left
+and right Skill IDs ascending. Return sorted Agent IDs and the existing
+bounded Jaccard basis with at most 20 shared terms of at most 64 characters.
+The global Top 25 and Finding semantics remain in effect. The routing
+overlap view is read-only inspection evidence and grants no Plan authority.
+
+For each side, count qualifying Placements on common Agents once and sum
+their frozen frontmatter bytes. No frontmatter counts as known zero.
+Unclosed frontmatter and missing measurements count as unknown. Claude
+Code `name-only` bytes still measure the disk. Usage comes from observed
+positive `matched`, `loaded`, `applied`, and `outcome` stages for the same
+logical Skill on common Agents. Group by Agent and deduplicate in stage
+order. Usage describes the Skill across copies and cannot establish non-use.
+The Snapshot's sampling boundaries still apply.
+
+Each item binds a `detail_argv` to its persisted Report and rank.
+`report --routing-overlap REPORT_ID RANK --json` returns the Report and
+Snapshot IDs and the pair, adding per-side description, declared triggers,
+and `exposure_by_agent` records with `agent` and the observed `basis`
+values (`on`, `name-only`, or `directory_discovery`). Descriptions are
+limited to 512 characters and triggers to ten entries of 160 characters
+each, with truncation marked. Legacy Reports can backfill the ranking
+from the same current-format Snapshot under an exclusive lock and retain
+their Report and Finding IDs. Subsequent reads reuse the stored ranking.
 
 `report --finding ID --json` returns compact paged Evidence items by default.
 Each item contains the Evidence ID, subject, path, quality, and decision facts;

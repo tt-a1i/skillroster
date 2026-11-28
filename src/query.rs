@@ -1,4 +1,5 @@
 pub(crate) mod group_review;
+pub(crate) mod routing_overlap;
 
 use crate::harness::AgentKind;
 use crate::model::FindingRecord;
@@ -71,6 +72,48 @@ fn semantic_overlap_basis_from_tokens(
         shared_terms,
         shared_terms_truncated,
     })
+}
+
+pub(crate) const SEMANTIC_COMPARISON_DESCRIPTION_LIMIT: usize = 512;
+pub(crate) const SEMANTIC_COMPARISON_LIST_LIMIT: usize = 10;
+pub(crate) const SEMANTIC_COMPARISON_LIST_ITEM_LIMIT: usize = 160;
+
+pub(crate) fn bounded_semantic_text(value: &str, limit: usize) -> (String, bool) {
+    let bounded = value.chars().take(limit).collect::<String>();
+    let truncated = value.chars().count() > limit;
+    (bounded, truncated)
+}
+
+pub(crate) fn bounded_semantic_optional_text(
+    value: Option<&str>,
+    limit: usize,
+) -> (Option<String>, bool) {
+    value
+        .map(|value| {
+            let (bounded, truncated) = bounded_semantic_text(value, limit);
+            (Some(bounded), truncated)
+        })
+        .unwrap_or((None, false))
+}
+
+pub(crate) fn bounded_semantic_list<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    item_limit: usize,
+    character_limit: usize,
+) -> (Vec<String>, usize, bool) {
+    let values = values.into_iter().collect::<Vec<_>>();
+    let count = values.len();
+    let mut truncated = count > item_limit;
+    let bounded = values
+        .into_iter()
+        .take(item_limit)
+        .map(|value| {
+            let (bounded, value_truncated) = bounded_semantic_text(value, character_limit);
+            truncated |= value_truncated;
+            bounded
+        })
+        .collect::<Vec<_>>();
+    (bounded, count, truncated)
 }
 
 pub(crate) fn semantic_overlap_basis(
@@ -314,6 +357,7 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub category_counts: BTreeMap<String, usize>,
     pub semantic_overlap_candidates: SemanticOverlapCandidates,
+    pub(crate) co_exposed_routing_overlap: routing_overlap::RoutingOverlap,
     pub files_changed: bool,
 }
 
@@ -661,7 +705,8 @@ pub fn build_report(scan: &ScanResult) -> Report {
     layout_findings(scan, &mut findings);
     exposure_findings(scan, &mut findings);
     usage_findings(scan, &mut findings);
-    let semantic_overlap_candidates = overlap_findings(scan, &mut findings);
+    let (semantic_overlap_candidates, co_exposed_routing_overlap) =
+        overlap_findings(scan, &mut findings);
     routing_findings(scan, &mut findings);
     lifecycle_findings(scan, &mut findings);
     prioritize_report_findings(&mut findings, 3);
@@ -677,6 +722,7 @@ pub fn build_report(scan: &ScanResult) -> Report {
         findings,
         category_counts,
         semantic_overlap_candidates,
+        co_exposed_routing_overlap,
         files_changed: false,
     }
 }
@@ -1445,7 +1491,10 @@ fn usage_findings(scan: &ScanResult, findings: &mut Vec<Finding>) {
     }
 }
 
-fn overlap_findings(scan: &ScanResult, findings: &mut Vec<Finding>) -> SemanticOverlapCandidates {
+fn overlap_findings(
+    scan: &ScanResult,
+    findings: &mut Vec<Finding>,
+) -> (SemanticOverlapCandidates, routing_overlap::RoutingOverlap) {
     for (skill_id, placements) in placements_by_skill(scan) {
         let Some(skill) = scan.skills.iter().find(|skill| skill.id == skill_id) else {
             continue;
@@ -1502,6 +1551,51 @@ fn overlap_findings(scan: &ScanResult, findings: &mut Vec<Finding>) -> SemanticO
         }
     }
 
+    let (candidates, candidate_count, co_exposed) = overlap_candidates(scan);
+    let returned_count = candidates.len();
+    for (similarity, left, right) in candidates {
+        push_finding(
+            findings,
+            FindingKind::SemanticOverlapCandidate,
+            FindingCategory::Overlap,
+            Severity::Low,
+            SEMANTIC_OVERLAP_FINDING_TITLE,
+            format!(
+                "{} and {} share routing vocabulary (Jaccard {:.2}); this is review-only candidate evidence, not a confirmed duplicate.",
+                left.name, right.name, similarity
+            ),
+            vec![left.id.clone(), right.id.clone()],
+            Vec::new(),
+            vec![
+                format!("digest:{}", left.content_digest),
+                format!("digest:{}", right.content_digest),
+            ],
+            EvidenceQuality::Inferred,
+        );
+    }
+    (
+        SemanticOverlapCandidates {
+            candidate_count,
+            returned_count,
+            truncated: candidate_count > returned_count,
+        },
+        co_exposed,
+    )
+}
+
+pub(crate) fn co_exposed_routing_overlap(scan: &ScanResult) -> routing_overlap::RoutingOverlap {
+    overlap_candidates(scan).2
+}
+
+type SemanticCandidate<'a> = (f64, &'a ScannedSkill, &'a ScannedSkill);
+
+fn overlap_candidates(
+    scan: &ScanResult,
+) -> (
+    Vec<SemanticCandidate<'_>>,
+    usize,
+    routing_overlap::RoutingOverlap,
+) {
     // Semantic similarity is deliberately candidate evidence only. It never
     // authorizes consolidation, deletion, or an automatic Plan.
     let vocabularies = scan
@@ -1514,6 +1608,7 @@ fn overlap_findings(scan: &ScanResult, findings: &mut Vec<Finding>) -> SemanticO
         .iter()
         .map(|skill| normalize_skill_name(&skill.name))
         .collect::<Vec<_>>();
+    let mut co_exposed = routing_overlap::Ranking::new(scan);
     let mut candidates = Vec::with_capacity(SEMANTIC_CANDIDATE_LIMIT);
     let compare = |left: &(f64, &ScannedSkill, &ScannedSkill),
                    right: &(f64, &ScannedSkill, &ScannedSkill)| {
@@ -1545,6 +1640,7 @@ fn overlap_findings(scan: &ScanResult, findings: &mut Vec<Finding>) -> SemanticO
             let similarity = intersection_count as f64 / union_count as f64;
             if similarity >= 0.45 {
                 candidate_count = candidate_count.saturating_add(1);
+                co_exposed.consider(index, right_index, similarity);
                 let candidate = (similarity, left, right);
                 // Insert after equal keys, retaining the old stable-sort order.
                 // Discard the worst entry before insertion, never retaining >25.
@@ -1559,32 +1655,11 @@ fn overlap_findings(scan: &ScanResult, findings: &mut Vec<Finding>) -> SemanticO
             }
         }
     }
-    let returned_count = candidates.len();
-    for (similarity, left, right) in candidates {
-        push_finding(
-            findings,
-            FindingKind::SemanticOverlapCandidate,
-            FindingCategory::Overlap,
-            Severity::Low,
-            SEMANTIC_OVERLAP_FINDING_TITLE,
-            format!(
-                "{} and {} share routing vocabulary (Jaccard {:.2}); this is review-only candidate evidence, not a confirmed duplicate.",
-                left.name, right.name, similarity
-            ),
-            vec![left.id.clone(), right.id.clone()],
-            Vec::new(),
-            vec![
-                format!("digest:{}", left.content_digest),
-                format!("digest:{}", right.content_digest),
-            ],
-            EvidenceQuality::Inferred,
-        );
-    }
-    SemanticOverlapCandidates {
+    (
+        candidates,
         candidate_count,
-        returned_count,
-        truncated: candidate_count > returned_count,
-    }
+        co_exposed.finish(&vocabularies),
+    )
 }
 
 fn physical_source_identity(
@@ -4064,7 +4139,7 @@ mod tests {
         scan.usage.clear();
 
         let mut findings = Vec::new();
-        let candidates = overlap_findings(&scan, &mut findings);
+        let (candidates, _) = overlap_findings(&scan, &mut findings);
 
         assert_eq!(candidates.candidate_count, 193 * 192 / 2);
         assert_eq!(candidates.returned_count, 25);
@@ -4105,7 +4180,7 @@ mod tests {
         scan.usage.clear();
         let start = std::time::Instant::now();
         let mut findings = Vec::new();
-        let candidates = overlap_findings(&scan, &mut findings);
+        let (candidates, _) = overlap_findings(&scan, &mut findings);
         let elapsed = start.elapsed();
         assert_eq!(candidates.candidate_count, count * (count - 1) / 2);
         assert_eq!(candidates.returned_count, 25);
@@ -4167,7 +4242,7 @@ mod tests {
             let candidate_count = expected.len();
             expected.truncate(25);
             let mut findings = Vec::new();
-            let candidates = overlap_findings(&scan, &mut findings);
+            let (candidates, _) = overlap_findings(&scan, &mut findings);
             assert_eq!(candidates.candidate_count, candidate_count);
             assert_eq!(candidates.returned_count, expected.len());
             assert_eq!(candidates.truncated, candidate_count > expected.len());

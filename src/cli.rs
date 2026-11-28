@@ -145,6 +145,15 @@ pub struct ReportArgs {
     )]
     pub diff: Option<Vec<String>>,
 
+    /// Inspect a ranked routing overlap pair from the specified Report.
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["REPORT_ID", "RANK"],
+        conflicts_with_all = ["finding", "diff", "findings", "full", "summary", "limit", "offset"]
+    )]
+    pub routing_overlap: Option<Vec<String>>,
+
     /// List compact Finding summaries with pagination and optional filters.
     #[arg(long, conflicts_with_all = ["finding", "summary", "full"])]
     pub findings: bool,

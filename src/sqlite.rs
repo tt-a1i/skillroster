@@ -662,15 +662,36 @@ impl StateStore {
     }
 
     pub fn scan_payload<T: DeserializeOwned>(&self, id: &ScanId) -> StorageResult<Option<T>> {
-        self.connection
+        self.scan_payload_row(id)?
+            .map(|(payload, compact)| self.decode_scan(&payload, compact))
+            .transpose()
+    }
+
+    pub(crate) fn scan_metadata(
+        &self,
+        id: &ScanId,
+    ) -> StorageResult<Option<crate::scan::ScanResult>> {
+        let Some((payload, _)) = self.scan_payload_row(id)? else {
+            return Ok(None);
+        };
+        let mut metadata = from_json(&payload)?;
+        // Compact payloads store body references here. Neither references nor
+        // inline legacy bodies belong in a metadata-only projection.
+        for body in skill_body_values(&mut metadata) {
+            *body = serde_json::Value::String(String::new());
+        }
+        Ok(Some(serde_json::from_value(metadata)?))
+    }
+
+    fn scan_payload_row(&self, id: &ScanId) -> StorageResult<Option<(String, bool)>> {
+        Ok(self
+            .connection
             .query_row(
                 "SELECT payload_json, compact_bodies FROM scan_payloads WHERE scan_id = ?1",
                 [id.as_str()],
                 |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
             )
-            .optional()?
-            .map(|(payload, compact)| self.decode_scan(&payload, compact))
-            .transpose()
+            .optional()?)
     }
 
     pub fn latest_report(&self) -> StorageResult<Option<ReportRecord>> {
@@ -1430,6 +1451,19 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) fn save_report_routing_overlap(
+        &self,
+        id: &ReportId,
+        routing_overlap: &serde_json::Value,
+    ) -> StorageResult<()> {
+        self.connection.execute(
+            "UPDATE reports SET summary_json = json_set(summary_json, '$.co_exposed_routing_overlap', json(?2))
+             WHERE id = ?1",
+            params![id.as_str(), json(routing_overlap)?],
+        )?;
+        Ok(())
+    }
+
     pub fn get_report(&self, id: &ReportId) -> StorageResult<Option<ReportRecord>> {
         let stored = self
             .connection
@@ -1474,6 +1508,22 @@ impl StateStore {
                     let value: String =
                         details.query_row(params![id, report_id], |row| row.get(0))?;
                     *finding = from_json(&value)?;
+                }
+            }
+        }
+        // Rebuild the serialized score from its exact counts. JSON float
+        // parsing can otherwise change the last digit on a cache hit.
+        if let Some(pairs) = summary
+            .pointer_mut("/co_exposed_routing_overlap/items")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for pair in pairs {
+                let basis = &mut pair["basis"];
+                if let (Some(shared), Some(total)) = (
+                    basis["intersection_count"].as_u64(),
+                    basis["union_count"].as_u64().filter(|&total| total > 0),
+                ) {
+                    basis["score"] = serde_json::json!(shared as f64 / total as f64);
                 }
             }
         }

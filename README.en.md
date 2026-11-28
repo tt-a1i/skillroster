@@ -88,6 +88,13 @@ Add `--diff LEFT RIGHT` to compare verified entrypoints. For an actionable
 exact-duplicate group, use `plan --finding ID --keep-placement PLACEMENT_ID`
 to preview keeping the chosen original in place.
 
+`check` also names one pair that shares routing vocabulary and is listed by
+at least one common local Agent. Run the displayed
+`skillroster report --routing-overlap REPORT_ID 1` to see both Skills'
+descriptions, declared triggers, visibility, frontmatter bytes on disk, and
+observed usage stages. `check --json` and MCP `inspect_skills` return up to
+three pairs for inspection.
+
 ## The governance result at a glance
 
 On the same deterministic 120-Skill inventory, the public CLI acceptance path

@@ -74,8 +74,19 @@ pub(super) fn report(
         diff.compare(&left_text, &right_text)?;
     }
     let mut detail = report_command(store, state_dir, request)?;
-    detail["entrypoint_diff"] = serde_json::to_value(diff)?;
+    let mut diff = serde_json::to_value(diff)?;
+    // Endpoint metadata is shown in full and does not consume the content preview budget.
+    diff["left"] = endpoint(left);
+    diff["right"] = endpoint(right);
+    detail["entrypoint_diff"] = diff;
     Ok(detail)
+}
+
+fn endpoint(placement: &scan::SkillPlacement) -> Value {
+    json!({
+        "agent": placement.agent.map(AgentKind::id),
+        "entrypoint": placement.entrypoint,
+    })
 }
 
 pub(super) fn add_hint(

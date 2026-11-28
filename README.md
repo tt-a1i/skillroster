@@ -84,6 +84,11 @@ MCP 提供检索和诊断；修改仍走 CLI 的 Plan、确认、Apply、Receipt
 Placement。需要对比原文时加 `--diff LEFT RIGHT`。对可治理的精确重复组，
 用 `plan --finding ID --keep-placement PLACEMENT_ID` 预览保留哪个原件。
 
+`check` 也会点名一对共享路由词、且列在同一个本地 Agent 中的 Skill。
+运行显示的 `skillroster report --routing-overlap REPORT_ID 1`，即可同时查看
+双方的描述、声明触发词、可见性、磁盘 frontmatter 字节和已观测使用阶段。
+`check --json` 和 MCP `inspect_skills` 返回最多三对；这些证据供人工检查。
+
 ## 一眼看懂治理结果
 
 在同一份确定性的 120-Skill 清单上，公开 CLI 验收会实际执行 Scan、Report、Plan、
