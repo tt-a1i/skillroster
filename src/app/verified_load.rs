@@ -224,6 +224,52 @@ pub(super) fn verified_skill_placement_load(
     Ok(loaded)
 }
 
+/// Verify a user Snapshot placement selected by ID for an explicit comparison.
+pub(super) fn comparison_content(
+    scan: &ScanResult,
+    state_dir: &Path,
+    placement: &scan::SkillPlacement,
+) -> Result<String> {
+    let observed = scan.observed_skill_for_placement(placement);
+    let blocked = |reason, path, expected_digest, actual_digest| SkillLoadBlocked {
+        reason,
+        skill_id: placement.skill_id.clone(),
+        skill_name: observed.map(|skill| skill.name.clone()).unwrap_or_default(),
+        path,
+        roster_state: "unknown".into(),
+        mutation_scopes: placement
+            .mutation_scope
+            .iter()
+            .map(|scope| scope.id().to_owned())
+            .collect(),
+        expected_digest,
+        actual_digest,
+        retry_argv: None,
+        retrieval: None,
+    };
+    let reject = |reason| blocked(reason, Some(placement.entrypoint.clone()), None, None);
+    if placement.mutation_scope.is_none_or(|scope| {
+        matches!(
+            scope,
+            scan::MutationScope::UntrustedExternal | scan::MutationScope::ProjectReadOnly
+        )
+    }) {
+        return Err(reject("untrusted_external_source").into());
+    }
+    if placement.fingerprint_completeness != scan::FingerprintCompleteness::Complete {
+        return Err(reject("package_fingerprint_incomplete").into());
+    }
+    if observed.is_none() || placement.content_identity_digest.is_none() {
+        return Err(reject("placement_routing_identity_missing").into());
+    }
+    let digest = placement
+        .entrypoint_digest
+        .clone()
+        .ok_or_else(|| reject("legacy_snapshot_requires_rescan"))?;
+    let (content, _, _) = verify_user_skill_content(scan, state_dir, placement, digest, &blocked)?;
+    Ok(content)
+}
+
 fn verify_user_skill_content(
     scan: &ScanResult,
     state_dir: &Path,
@@ -281,14 +327,20 @@ fn verify_user_skill_content(
         )
         .into());
     }
-    let bytes = std::fs::read(&before).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&before)
+        .and_then(|file| {
+            file.take(MAX_AGENT_LOADED_SKILL_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| {
+            blocked(
+                "entrypoint_unreadable",
+                Some(path.clone()),
+                Some(expected_entrypoint_digest.clone()),
+                None,
+            )
+        })?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AGENT_LOADED_SKILL_BYTES {
         return Err(blocked(
             "entrypoint_exceeds_content_limit",

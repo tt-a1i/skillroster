@@ -135,6 +135,16 @@ pub struct ReportArgs {
     #[arg(long, conflicts_with_all = ["findings", "summary"])]
     pub finding: Option<String>,
 
+    /// Compare two verified placement entrypoints from the same Finding.
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["LEFT_PLACEMENT_ID", "RIGHT_PLACEMENT_ID"],
+        requires = "finding",
+        conflicts_with_all = ["findings", "full", "summary", "limit", "offset"]
+    )]
+    pub diff: Option<Vec<String>>,
+
     /// List compact Finding summaries with pagination and optional filters.
     #[arg(long, conflicts_with_all = ["finding", "summary", "full"])]
     pub findings: bool,
@@ -280,9 +290,18 @@ pub struct PlanArgs {
     #[arg(long, conflicts_with_all = ["show", "finding", "adopt_shared", "core_limit"])]
     pub stdin: bool,
 
-    /// Preview the complete Roster change for this current Finding.
+    /// Preview a change for this current Finding.
     #[arg(long, value_name = "FINDING_ID", conflicts_with_all = ["show", "adopt_shared"])]
     pub finding: Option<String>,
+
+    /// Keep this exact-duplicate source at its current path.
+    #[arg(
+        long,
+        value_name = "PLACEMENT_ID",
+        requires = "finding",
+        conflicts_with_all = ["core_limit", "adopt_shared", "show", "stdin"]
+    )]
+    pub keep_placement: Option<String>,
 
     /// Preview explicit adoption of the observed shared Skills.
     #[arg(long, conflicts_with_all = ["show", "finding"])]

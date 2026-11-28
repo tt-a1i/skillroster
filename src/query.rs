@@ -1,3 +1,5 @@
+pub(crate) mod group_review;
+
 use crate::harness::AgentKind;
 use crate::model::FindingRecord;
 use crate::scan::{
@@ -3534,6 +3536,20 @@ mod tests {
         );
         assert!(findings[0].summary.contains("(2 total)"));
         assert!(findings[0].summary.contains("deploy, research"));
+        let finding = findings[0];
+        let review = group_review::summarize(
+            &scan,
+            &[serde_json::json!({
+                "id": finding.id,
+                "kind": finding.kind,
+                "affected_skill_ids": finding.affected_skill_ids,
+                "affected_placement_ids": finding.affected_placement_ids,
+                "actionability": "review_required"
+            })],
+        );
+        assert_eq!(review["same_name_group_count"], 1);
+        assert_eq!(review["items"][0]["name"], "deploy");
+        assert_eq!(review["items"][0]["variant_count"], 2);
     }
 
     #[test]

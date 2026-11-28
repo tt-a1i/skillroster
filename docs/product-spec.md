@@ -486,9 +486,10 @@ skillroster init [--agent <id>] [--modified-choice retain-local|adopt-current]
 skillroster mcp
 skillroster scan [--summary] [--json]
 skillroster report [--summary | --full | --findings [--category <category>] [--severity <severity>] | --finding <id> [--full]] [--limit <n>] [--offset <n>] [--json]
+skillroster report --finding <id> --diff <left-placement-id> <right-placement-id> [--json]
 skillroster find [--project <directory>] [--require-project-digest <digest>] [--hint <text>]... [--limit <n>] [--load] [--variant-skill-id <skill-id>] [--variant-placement-id <placement-id>] [--require-snapshot <scan-id>] [--json] -- <task>
 skillroster plan --stdin [--json]
-skillroster plan --finding <finding-id> [--core-limit <n>] [--json]
+skillroster plan --finding <finding-id> [--core-limit <n> | --keep-placement <placement-id>] [--json]
 skillroster plan --adopt-shared [--core-limit <n>] [--json]
 skillroster plan --show <plan-id> [--json]
 skillroster apply <plan-id> [--json]
@@ -515,8 +516,18 @@ persisted Report.
 ### One-call entry paths
 
 `check` returns the existing compact Report: core metrics, up to three review
-Findings and typed next actions. It runs a complete read-only Scan only when no
-completed Snapshot exists, mutation/source-permission invalidation requires one,
+Findings and typed next actions. Check and MCP inspection also return
+`group_review` from the same Report's complete Finding set. It gives the
+total same-name and exact-duplicate group counts, up to three named groups,
+and a truncation flag. Each group carries the persisted Finding ID, Agents,
+actionability, and detail argv. When both kinds exist, the first two items
+cover one group of each kind and the third favors a same-name group. Same-name
+groups favor multiple Agents and known entrypoint differences. Exact duplicates
+favor available planning and fewer physical sources. Normalized name and stable
+identity break ties. A cached Report can add this field from its Snapshot and
+persisted Findings without reading Skill bodies or sampling sessions. Check
+runs a complete read-only Scan when no completed Snapshot exists, when mutation
+or source-permission invalidation requires a Scan,
 or the existing content/native configuration contract detects drift or legacy
 data. Otherwise it reuses the Snapshot and cached Report. Reuse compares a bounded filesystem metadata signature over known roots,
 directory entries, links and package files. Added, deleted or modified Skills
@@ -524,8 +535,8 @@ trigger Scan; this is a change detector, not a replacement for byte-level
 verification or a daemon. Incomplete or legacy signatures cannot authorize
 reuse. Explicit `scan` remains available. JSON keeps the versioned envelope with `command: check`,
 `scan_performed`, `snapshot_id`, `report_id`, `primary_metrics` and
-`exposed_metadata_footprint`. Independent Scan/Report behavior is unchanged.
-Snapshot/Report persistence changes only local observation state.
+`exposed_metadata_footprint`. Snapshot and Report persistence changes only local
+observation state.
 A pinned MCP `require_snapshot` read validates the existing Snapshot and disk
 signature without refreshing; mismatching IDs retain optimistic-lock errors.
 CLI `find --require-snapshot` enforces the same disk and policy checks.
@@ -638,7 +649,8 @@ Only two tools are exposed, both annotated read-only:
   Snapshot return the CLI refusal without an automatic Scan. Unbound Find
   refreshes only when the Snapshot readiness contract requires it.
 - `inspect_skills`: empty arguments; Check's Inventory, measured metadata
-  bytes, changes since the previous comparable Snapshot and Top Findings.
+  bytes, named groups in `group_review`, changes since the previous comparable
+  Snapshot in `changes_since_previous`, and Top Findings.
 
 Handshake/listing do not initialize inventory state. Arguments validate before
 scanning. Results carry the CLI envelope as text JSON and `structuredContent`.
@@ -655,6 +667,20 @@ decision and action chain without spending context on a large first page.
 Explicit `--limit` values always win on paged Finding lists and detail;
 `page` totals and continuation actions remain the authoritative path to
 omitted rows. Top-level `report --full` remains an unpaged exhaustive export.
+
+`report --finding ID --diff LEFT RIGHT` compares two explicitly chosen
+Placement IDs from the Finding. Both entrypoints must pass existing permission,
+path, package fingerprint, digest, UTF-8, and 128 KiB load checks before
+either appears in output. The optional `entrypoint_diff` JSON contains numbered
+hunks with at most three hunks, 40 changed lines, and 8 KiB. Identical entrypoints
+with different package fingerprints report a supporting-file difference.
+Ordinary summary and detail views carry metadata only.
+
+`plan --finding ID --keep-placement PLACEMENT_ID` previews a current exact
+duplicate group as a `finding_library_changes` request with
+`requested_state: managed`. Existing validation verifies every placement and
+keeps the chosen physical source at its current path. Apply and Undo use the
+same Plan, confirmation and Receipt flow.
 
 `find --require-snapshot <scan-id>` is an optimistic read boundary used by
 typed continuation actions. Find fails closed with `find_snapshot_changed`

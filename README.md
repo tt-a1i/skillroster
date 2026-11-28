@@ -79,6 +79,11 @@ MCP 提供检索和诊断；修改仍走 CLI 的 Plan、确认、Apply、Receipt
 
 在当前开发分支，`skillroster find --project . --hint "review a Pull Request on GitHub" --load -- "审查 Pull Request"` 可在任务中同时检索用户 Skill 和当前项目的 `.agents/skills`、`.claude/skills`。MCP 调用 `find_skill` 时传入 `project_root` 即可切换项目。结果标明来源，同名不同内容需要显式选择。项目查询复用用户快照。外部工具安装或升级 Skill 后，`check` 和 `inspect_skills` 会对比最近两份可比快照，显示变更和默认暴露数。
 
+当前开发分支的 `check` 会点名最多三组同名分叉或精确重复，`inspect_skills`
+也会返回 `group_review`。用 `report --finding ID` 查看 Agent、入口路径和可选
+Placement。需要对比原文时加 `--diff LEFT RIGHT`。对可治理的精确重复组，
+用 `plan --finding ID --keep-placement PLACEMENT_ID` 预览保留哪个原件。
+
 ## 一眼看懂治理结果
 
 在同一份确定性的 120-Skill 清单上，公开 CLI 验收会实际执行 Scan、Report、Plan、

@@ -312,3 +312,621 @@ fn change_examples_use_the_name_observed_at_each_changed_placement() {
     names.sort();
     assert_eq!(names, ["editor", "writer"]);
 }
+
+#[test]
+fn named_groups_survive_compact_findings_and_legacy_report_backfill() {
+    let fixture = Fixture::new();
+    for (agent, body) in [("codex", "FORK_LEFT_BODY"), ("claude", "FORK_RIGHT_BODY")] {
+        fixture.skill(&format!(".{agent}/skills/fork"), "fork", body);
+        fixture.skill(&format!(".{agent}/skills/copy"), "copy", "DUPLICATE_BODY");
+    }
+    for n in 0..53 {
+        let name = format!("skill-{n:02}");
+        fixture.skill(&format!(".codex/skills/{name}"), &name, &name);
+    }
+    #[cfg(unix)]
+    {
+        let external = fixture.temp.path().join("external");
+        write_skill(&external, "external", "EXTERNAL_BODY");
+        std::os::unix::fs::symlink(external, fixture.home(".codex/skills/external")).unwrap();
+    }
+    let first = fixture.check();
+    let review = &first["group_review"];
+    assert_eq!(review["same_name_group_count"], 1);
+    assert_eq!(review["exact_duplicate_group_count"], 1);
+    assert_eq!(review["truncated"], false);
+    assert_eq!(review["items"][0]["name"], "fork");
+    assert_eq!(
+        review["items"][0]["affected_agents"],
+        json!(["claude-code", "codex"])
+    );
+    assert_eq!(review["items"][0]["difference_scope"], "entrypoint_content");
+    assert_eq!(review["items"][1]["name"], "copy");
+    assert_eq!(review["items"][1]["physical_source_count"], 2);
+    assert_eq!(review["items"][1]["placement_count"], 2);
+    let detail = review["items"][0]["detail_argv"].as_array().unwrap();
+    assert_eq!(detail[0], env!("CARGO_BIN_EXE_skillroster"));
+    assert!(detail.contains(&json!(fixture.home(""))));
+    assert_eq!(detail[detail.len() - 1], review["items"][0]["finding_id"]);
+    assert!(!first.to_string().contains("FORK_LEFT_BODY"));
+    assert!(!first.to_string().contains("DUPLICATE_BODY"));
+
+    let db = rusqlite::Connection::open(fixture.temp.path().join("state/skillroster.db")).unwrap();
+    let count_scans = || {
+        db.query_row("SELECT count(*) FROM scans", [], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    let before_scans = count_scans();
+    db.execute(
+        "UPDATE reports SET summary_json = json_remove(summary_json, '$.group_review')",
+        [],
+    )
+    .unwrap();
+    let second = fixture.inspect();
+    assert_eq!(second["scan_performed"], false);
+    for key in [
+        "snapshot_id",
+        "report_id",
+        "group_review",
+        "changes_since_previous",
+    ] {
+        assert_eq!(first[key], second[key], "{key}");
+    }
+    assert_eq!(fixture.check(), second);
+    assert_eq!(count_scans(), before_scans);
+    let persisted: String = db
+        .query_row(
+            "SELECT json_type(summary_json, '$.group_review') FROM reports",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted, "object");
+
+    for width in ["60", "80", "120"] {
+        let render = fixture
+            .command()
+            .args(["check"])
+            .env("NO_COLOR", "1")
+            .env("COLUMNS", width)
+            .output()
+            .unwrap();
+        assert!(render.status.success());
+        let render = String::from_utf8(render.stdout).unwrap();
+        assert!(!render.contains('\x1b'));
+        assert!(
+            render.find("Since previous").unwrap() < render.find("Skill groups").unwrap(),
+            "{render}"
+        );
+        for item in [
+            "fork",
+            "copy",
+            "SKILL.md differs",
+            "plan available",
+            "Next:",
+            "--finding",
+        ] {
+            assert!(render.contains(item), "{width} columns: {render}");
+        }
+        #[cfg(unix)]
+        {
+            let (_, command) = render.split_once("Next: ").unwrap();
+            let output = Command::new("sh")
+                .args(["-c", &format!("{} --json", command.trim_end())])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let opened: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(opened["result"]["id"], review["items"][0]["finding_id"]);
+        }
+        #[cfg(unix)]
+        assert!(
+            render.contains("External") || render.contains("external"),
+            "{render}"
+        );
+        assert!(
+            render
+                .lines()
+                .all(|line| line.chars().count() <= width.parse().unwrap()),
+            "{width} columns: {render}"
+        );
+    }
+}
+
+#[test]
+fn group_review_is_empty_without_groups() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.check()["group_review"],
+        json!({
+            "same_name_group_count": 0, "exact_duplicate_group_count": 0, "truncated": false, "items": []
+        })
+    );
+}
+
+fn finding_id<'a>(result: &'a Value, name: &str) -> &'a str {
+    result["group_review"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == name)
+        .unwrap_or_else(|| panic!("missing group {name} in {result}"))["finding_id"]
+        .as_str()
+        .unwrap()
+}
+
+fn placement_ids(detail: &Value) -> Vec<&str> {
+    detail["resolution"]["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|variant| variant["observations"].as_array().unwrap())
+        .map(|placement| placement["placement_id"].as_str().unwrap())
+        .collect()
+}
+
+fn fork(fixture: &Fixture, name: &str, left: &str, right: &str) {
+    fixture.skill(&format!(".codex/skills/{name}"), name, left);
+    fixture.skill(&format!(".claude/skills/{name}"), name, right);
+}
+
+#[test]
+fn report_compares_only_explicit_placement_bytes_and_numbers_each_side() {
+    let fixture = Fixture::new();
+    fork(
+        &fixture,
+        "fork",
+        "LEFT_PRIVATE\nstable\nremove me",
+        "RIGHT_PRIVATE\nstable\nadd me",
+    );
+    let check = fixture.check();
+    let id = finding_id(&check, "fork");
+    let detail = fixture.json(&["report", "--finding", id, "--json"]);
+    assert!(!detail.to_string().contains("LEFT_PRIVATE"));
+    assert!(!detail.to_string().contains("RIGHT_PRIVATE"));
+    let argv = detail["resolution"]["diff_argv"].as_array().unwrap();
+    let left = argv[argv.len() - 2].as_str().unwrap();
+    let right = argv[argv.len() - 1].as_str().unwrap();
+    let compared = fixture.json(&["report", "--finding", id, "--diff", left, right, "--json"]);
+    let diff = &compared["entrypoint_diff"];
+    assert_eq!(diff["left_placement_id"], left);
+    assert_eq!(diff["right_placement_id"], right);
+    assert_eq!(diff["state"], "entrypoint_content");
+    assert_eq!(diff["truncated"], false);
+    assert_eq!(diff["hunks"][0]["left_start_line"], 5);
+    assert_eq!(diff["hunks"][1]["right_start_line"], 7);
+    assert_eq!(diff["hunks"][0]["lines"][0]["marker"], "-");
+    assert_eq!(diff["hunks"][0]["lines"][1]["marker"], "+");
+    let changed = diff["hunks"][0]["lines"].to_string();
+    assert!(changed.contains("LEFT_PRIVATE") && changed.contains("RIGHT_PRIVATE"));
+    let output = fixture
+        .command()
+        .args(["report", "--finding", id, "--diff", left, right])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let human = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        human.contains("-    5") && human.contains("+    5"),
+        "{human}"
+    );
+    assert!(!human.contains("Review changed files"), "{human}");
+}
+
+#[test]
+fn report_identifies_supporting_file_differences_and_never_chooses_from_three_variants() {
+    let fixture = Fixture::new();
+    fork(&fixture, "fork", "SAME_PRIVATE_BODY", "SAME_PRIVATE_BODY");
+    for (agent, support) in [("codex", "a"), ("claude", "b")] {
+        fs::write(
+            fixture.home(&format!(".{agent}/skills/fork/guide.txt")),
+            support,
+        )
+        .unwrap();
+    }
+    let check = fixture.check();
+    let group = &check["group_review"]["items"][0];
+    assert_eq!(group["difference_scope"], "supporting_package_files");
+    assert_eq!(
+        group["entrypoint_comparison"]["state"],
+        "identical_across_variants"
+    );
+    let id = finding_id(&check, "fork");
+    let detail = fixture.json(&["report", "--finding", id, "--json"]);
+    assert!(detail["resolution"]["diff_argv"].is_null());
+    let ids = placement_ids(&detail);
+    let args = ["report", "--finding", id, "--diff", ids[0], ids[1]];
+    let diff = fixture.json(&[args.as_slice(), &["--json"]].concat());
+    assert_eq!(diff["entrypoint_diff"]["state"], "supporting_package_files");
+    assert_eq!(diff["entrypoint_diff"]["hunks"], json!([]));
+    assert!(!diff.to_string().contains("SAME_PRIVATE_BODY"));
+    let human = fixture.command().args(args).output().unwrap();
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .contains("supporting files differ")
+    );
+
+    fixture.skill(".agents/skills/fork", "fork", "THIRD_PRIVATE_BODY");
+    let check = fixture.check();
+    let id = finding_id(&check, "fork");
+    let detail = fixture.json(&["report", "--finding", id, "--json"]);
+    assert_eq!(detail["resolution"]["variant_count"], 3);
+    assert!(detail["resolution"]["diff_argv"].is_null());
+    let human = fixture
+        .command()
+        .args(["report", "--finding", id])
+        .output()
+        .unwrap();
+    let human = String::from_utf8(human.stdout).unwrap();
+    for placement in placement_ids(&detail) {
+        assert!(human.contains(placement), "{human}");
+    }
+    assert!(!human.contains("--diff"), "{human}");
+}
+
+fn assert_diff_refuses(fixture: &Fixture, id: &str, left: &str, right: &str, message: &str) {
+    for json_mode in [false, true] {
+        let mut command = fixture.command();
+        command.args(["report", "--finding", id, "--diff", left, right]);
+        if json_mode {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let output = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(output.contains(message), "{output}");
+        for private in [
+            "LEFT_PRIVATE",
+            "RIGHT_PRIVATE",
+            "EXTERNAL_PRIVATE",
+            "entrypoint_diff",
+        ] {
+            assert!(!output.contains(private), "{output}");
+        }
+    }
+}
+
+#[test]
+fn report_refuses_cross_group_drift_unreadable_and_oversized_placement_content() {
+    let fixture = Fixture::new();
+    fork(&fixture, "fork", "LEFT_PRIVATE", "RIGHT_PRIVATE");
+    fork(&fixture, "other", "Other a", "Other b");
+    let review = fixture.check();
+    let id = finding_id(&review, "fork");
+    let detail = fixture.json(&["report", "--finding", id, "--json"]);
+    let other = fixture.json(&[
+        "report",
+        "--finding",
+        finding_id(&review, "other"),
+        "--json",
+    ]);
+    let [left, right] = placement_ids(&detail).try_into().unwrap();
+    assert_diff_refuses(
+        &fixture,
+        id,
+        left,
+        placement_ids(&other)[0],
+        "does not belong",
+    );
+    let right_path = detail["resolution"]["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|variant| variant["observations"].as_array().unwrap())
+        .find(|placement| placement["placement_id"] == right)
+        .unwrap()["path"]
+        .as_str()
+        .unwrap();
+    let right_path = Path::new(right_path);
+    let before = fs::read(right_path).unwrap();
+    fs::write(
+        right_path.parent().unwrap().join("drift.txt"),
+        "package drift",
+    )
+    .unwrap();
+    assert_diff_refuses(&fixture, id, left, right, "package_identity_drift");
+    fs::remove_file(right_path.parent().unwrap().join("drift.txt")).unwrap();
+    fs::write(right_path, "changed entrypoint").unwrap();
+    assert_diff_refuses(&fixture, id, left, right, "entrypoint_content_drift");
+    fs::write(right_path, vec![b'x'; 128 * 1024 + 1]).unwrap();
+    assert_diff_refuses(
+        &fixture,
+        id,
+        left,
+        right,
+        "entrypoint_exceeds_content_limit",
+    );
+    fs::remove_file(right_path).unwrap();
+    assert_diff_refuses(&fixture, id, left, right, "entrypoint_unreadable");
+    #[cfg(unix)]
+    {
+        let outside = fixture.temp.path().join("external.md");
+        fs::write(&outside, "EXTERNAL_PRIVATE").unwrap();
+        std::os::unix::fs::symlink(outside, right_path).unwrap();
+        assert_diff_refuses(
+            &fixture,
+            id,
+            left,
+            right,
+            "entrypoint_escapes_approved_roots",
+        );
+        fs::remove_file(right_path).unwrap();
+    }
+    fs::write(right_path, before).unwrap();
+}
+
+#[test]
+fn report_diff_enforces_each_transport_limit() {
+    for (left, right, max_hunks, max_lines) in [
+        (
+            (0..5)
+                .map(|i| format!("left {i}\nanchor {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..5)
+                .map(|i| format!("right {i}\nanchor {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            3,
+            6,
+        ),
+        ("left\n".repeat(50), "right\n".repeat(50), 1, 40),
+        (
+            "a".repeat(3800) + "\n" + &"b".repeat(3800),
+            "c".repeat(3800),
+            1,
+            2,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fork(&fixture, "fork", &left, &right);
+        let check = fixture.check();
+        let id = finding_id(&check, "fork");
+        let detail = fixture.json(&["report", "--finding", id, "--json"]);
+        let ids = placement_ids(&detail);
+        let result = fixture.json(&[
+            "report",
+            "--finding",
+            id,
+            "--diff",
+            ids[0],
+            ids[1],
+            "--json",
+        ]);
+        let diff = &result["entrypoint_diff"];
+        assert_eq!(diff["truncated"], true);
+        let hunks = diff["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), max_hunks);
+        assert_eq!(
+            hunks
+                .iter()
+                .map(|hunk| hunk["lines"].as_array().unwrap().len())
+                .sum::<usize>(),
+            max_lines
+        );
+        assert!(serde_json::to_vec(diff).unwrap().len() <= 8 * 1024);
+    }
+}
+
+#[test]
+fn report_and_plan_options_require_an_unambiguous_selector() {
+    let fixture = Fixture::new();
+    for args in [
+        vec!["report", "--diff", "one", "two"],
+        vec!["report", "--finding", "id", "--diff", "one"],
+        vec![
+            "report",
+            "--finding",
+            "id",
+            "--diff",
+            "one",
+            "two",
+            "--full",
+        ],
+        vec![
+            "report",
+            "--finding",
+            "id",
+            "--diff",
+            "one",
+            "two",
+            "--findings",
+        ],
+        vec!["plan", "--keep-placement", "one"],
+        vec![
+            "plan",
+            "--finding",
+            "id",
+            "--keep-placement",
+            "one",
+            "--core-limit",
+            "10",
+        ],
+        vec![
+            "plan",
+            "--finding",
+            "id",
+            "--keep-placement",
+            "one",
+            "--adopt-shared",
+        ],
+        vec![
+            "plan",
+            "--finding",
+            "id",
+            "--keep-placement",
+            "one",
+            "--show",
+            "other",
+        ],
+        vec![
+            "plan",
+            "--finding",
+            "id",
+            "--keep-placement",
+            "one",
+            "--stdin",
+        ],
+    ] {
+        let output = fixture.command().args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+    }
+    assert!(!fixture.temp.path().join("state").exists());
+}
+
+#[test]
+fn keep_placement_rejects_provider_managed_duplicates() {
+    let fixture = Fixture::new();
+    let plugin = ".codex/plugins/cache/market/reviewer";
+    fixture.skill(&format!("{plugin}/1.0/skills/review"), "review", "same");
+    fixture.skill(".claude/skills/review", "review", "same");
+    fs::write(
+        fixture.home(&format!("{plugin}/.codex-remote-plugin-install.json")),
+        r#"{"schema_version":1,"remote_plugin_id":"reviewer_market"}"#,
+    )
+    .unwrap();
+    assert_readonly_duplicate_refused(&fixture, "provider_read_only");
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_placement_rejects_shared_duplicates() {
+    let fixture = Fixture::new();
+    fixture.skill(".agents_skills/review", "review", "same");
+    fixture.skill(".claude/skills/review", "review", "same");
+    for agent in [".codex", ".agents"] {
+        fs::create_dir_all(fixture.home(agent)).unwrap();
+        std::os::unix::fs::symlink(
+            "../.agents_skills",
+            fixture.home(&format!("{agent}/skills")),
+        )
+        .unwrap();
+    }
+    assert_readonly_duplicate_refused(&fixture, "shared_read_only");
+}
+
+fn assert_readonly_duplicate_refused(fixture: &Fixture, scope: &str) {
+    let check = fixture.check();
+    let id = finding_id(&check, "review");
+    assert_eq!(
+        check["group_review"]["items"][0]["actionability"],
+        "blocked"
+    );
+    let detail = fixture.json(&["report", "--finding", id, "--full", "--json"]);
+    assert_eq!(detail["planning"]["supported"], false);
+    assert!(
+        detail["planning"]["mutation_scopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(scope))
+    );
+    assert!(detail["planning"]["keep_placement_choices"].is_null());
+    let placement = detail["affected_placement_ids"][0].as_str().unwrap();
+    let output = fixture
+        .command()
+        .args([
+            "plan",
+            "--finding",
+            id,
+            "--keep-placement",
+            placement,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().contains(scope));
+    assert_eq!(fixture.json(&["status", "--json"])["pending_plan_count"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_placement_refuses_a_link_and_a_non_duplicate_finding() {
+    let fixture = Fixture::new();
+    fork(&fixture, "fork", "one", "two");
+    fork(&fixture, "repeat", "same", "same");
+    std::os::unix::fs::symlink("repeat", fixture.home(".codex/skills/alias")).unwrap();
+    let check = fixture.check();
+    let id = finding_id(&check, "repeat");
+    let group = &check["group_review"]["items"][1];
+    assert_eq!(group["physical_source_count"], 2);
+    assert_eq!(group["placement_count"], 3);
+    let detail = fixture.json(&["report", "--finding", id, "--full", "--json"]);
+    let choices = detail["planning"]["keep_placement_choices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(choices.len(), 2);
+    let alias_id = detail["affected_placement_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|id| choices.iter().all(|choice| choice["placement_id"] != **id))
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let fork_id = finding_id(&check, "fork");
+    for (finding, placement, message) in [
+        (id, alias_id, "owned real directory"),
+        (
+            fork_id,
+            choices[0]["placement_id"].as_str().unwrap(),
+            "not an exact-duplicate Finding",
+        ),
+    ] {
+        let output = fixture
+            .command()
+            .args([
+                "plan",
+                "--finding",
+                finding,
+                "--keep-placement",
+                placement,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert!(out.contains(message), "{out}");
+    }
+    assert_eq!(fixture.json(&["status", "--json"])["pending_plan_count"], 0);
+}
+
+#[test]
+fn keep_placement_rejects_an_exact_subset_of_a_declared_skill() {
+    let fixture = Fixture::new();
+    for (directory, body) in [("a", "same"), ("b", "same"), ("c", "different")] {
+        let package = fixture.home(&format!(".codex/skills/{directory}"));
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("SKILL.md"),
+            format!("---\nname: review\ndescription: Review\nsource: example/review\nversion: '1.0'\n---\n{body}\n"),
+        ).unwrap();
+    }
+    let check = fixture.check();
+    let id = finding_id(&check, "review");
+    let group = &check["group_review"]["items"][0];
+    assert_eq!(group["physical_source_count"], 2);
+    assert_eq!(group["actionability"], "blocked");
+    let detail = fixture.json(&["report", "--finding", id, "--full", "--json"]);
+    let placement = detail["affected_placement_ids"][0].as_str().unwrap();
+    let output = fixture
+        .command()
+        .args([
+            "plan",
+            "--finding",
+            id,
+            "--keep-placement",
+            placement,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(out.contains("does not cover every placement"), "{out}");
+    assert_eq!(fixture.json(&["status", "--json"])["pending_plan_count"], 0);
+}

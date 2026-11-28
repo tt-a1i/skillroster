@@ -54,6 +54,13 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
         width,
     );
     changes_since_previous(&value["changes_since_previous"], lines, width);
+    let groups = value["group_review"]["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !groups.is_empty() {
+        group_review(&value["group_review"], groups, lines, width);
+    }
     if let Some(roots) = value["project_local_skill_roots"]
         .as_array()
         .filter(|roots| !roots.is_empty())
@@ -134,12 +141,23 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
         .find(|finding| finding["planning"]["request_template"].is_object())
         .and_then(|finding| finding["id"].as_str())
     {
-        lines.push(format!("Preview: plan --finding {id}"));
+        command_hint(
+            lines,
+            "Preview:",
+            &serde_json::json!(["plan", "--finding", id]),
+            Some(width),
+        );
     }
     if value["shared_adoption"].is_object() {
         lines.push("Shared Skills preview: skillroster plan --adopt-shared".into());
     }
     lines.push(format!("Report: {}", text(value, "report_id")));
+    if let Some(group) = groups.first() {
+        lines.push(String::new());
+        lines.push("Read-only · no Agent files changed".into());
+        command_hint(lines, "Next:", &group["detail_argv"], Some(width));
+        return;
+    }
     lines.extend(summary(
         "Read-only · no Agent files changed",
         if findings.is_empty() {
@@ -148,6 +166,69 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
             "Next: review IDs and evidence with report --findings."
         },
     ));
+}
+
+fn group_review(review: &Value, groups: &[Value], lines: &mut Vec<String>, width: usize) {
+    lines.push(String::new());
+    let divergent = review["same_name_group_count"].as_u64().unwrap_or_default();
+    let exact = review["exact_duplicate_group_count"]
+        .as_u64()
+        .unwrap_or_default();
+    lines.push(format!(
+        "Skill groups · {} of {}",
+        groups.len(),
+        divergent + exact
+    ));
+    for group in groups {
+        let name = terminal_text(&text(group, "name"));
+        let agents = group["affected_agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(core_agent_label)
+            .collect::<Vec<_>>();
+        let (count, detail) = if group["kind"] == "same_name_divergent_content" {
+            (
+                format!("{} variants", text(group, "variant_count")),
+                difference_label(&group["difference_scope"]),
+            )
+        } else {
+            let status = if group["actionability"] == "plan_available" {
+                "plan available"
+            } else {
+                "plan blocked"
+            };
+            (
+                format!("{} sources", text(group, "physical_source_count")),
+                status,
+            )
+        };
+        let mut row = vec![middle_truncate(&name, width.saturating_sub(8)), count];
+        row.extend(if agents.is_empty() {
+            vec!["source-only".to_owned()]
+        } else {
+            agents.chunks(3).map(|chunk| chunk.join(", ")).collect()
+        });
+        row.push(detail.to_owned());
+        lines.extend(wrap_group_row(&row, width));
+    }
+}
+
+fn wrap_group_row(items: &[String], width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut line = format!("  {}", items[0]);
+    for item in &items[1..] {
+        if display_width(&line) + 3 + display_width(item) <= width {
+            line.push_str(" · ");
+            line.push_str(item);
+        } else {
+            rows.push(line);
+            line = format!("    {item}");
+        }
+    }
+    rows.push(line);
+    rows
 }
 
 fn changes_since_previous(changes: &Value, lines: &mut Vec<String>, width: usize) {

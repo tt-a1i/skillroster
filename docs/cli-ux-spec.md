@@ -114,7 +114,11 @@ metrics, up to three review Findings and the same Report next steps. JSON adds
 counts and a few names show additions, removals, content and link changes,
 and default exposure before and after. A first or incomparable observation
 shows its baseline status. Cached output continues to describe the same pair.
-The CLI JSON and MCP `inspect_skills` expose `changes_since_previous`.
+The CLI JSON and MCP `inspect_skills` expose `changes_since_previous` and
+`group_review`. After the change summary, Check names up to three same-name
+or exact-duplicate groups with their Agents, variant or physical-source count,
+and difference scope or planning status. The first Next command opens the
+first named Finding.
 Finding rows retain `blocked` or `plan available` even when a narrow terminal
 shortens their titles. A leading external-link Finding asks for exact-path
 review before read permission; it never suggests an automatic fix.
@@ -180,6 +184,15 @@ per-Agent selection preview and the semantic `finding_roster_changes` shape;
 complete placement and Roster changes remain CLI-owned. An escaping-link Finding returns observed targets and a required
 trust decision instead of a Plan suggestion.
 
+Same-name detail shows each variant's Agents, entrypoint paths, and Placement
+IDs. Two comparable variants with different entrypoints offer a copyable
+`report --finding ID --diff LEFT RIGHT` command. Larger groups list IDs for
+explicit selection. Diff output shows bounded, numbered additions and removals,
+or identifies a package difference outside the entrypoint when both entrypoints
+match. A failed check on either side returns an error before showing content.
+Exact-duplicate detail lists eligible originals in path order and offers
+`plan --finding ID --keep-placement PLACEMENT_ID` for each displayed source.
+
 Human Finding output shows the issue, severity, affected counts, affected
 Agents, actionability, reversibility, bounded paths, and any required trust
 decision. It must not render a Finding as an empty aggregate report. Finding
@@ -229,6 +242,10 @@ reuse the existing request validation and never Apply. Check presents these
 entrances; JSON summaries carry the canonical `planning.request_template`.
 Plan help and unknown-field errors name `finding_roster_changes`,
 `finding_library_changes` and `adopt_shared_skills` alongside the raw fields.
+
+An exact-duplicate Plan from `--keep-placement` shows the retained path,
+the number of paths replaced with links, affected Agents, physical-source and
+default-exposure counts before and after, and the immutable Plan ID.
 
 The first Report view exposes `plan_available` when a Plan is available and a
 separate `shared_adoption` request template for the explicit adoption choice.

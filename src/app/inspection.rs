@@ -94,12 +94,13 @@ pub(super) fn read_command(
             result["session_sampling_deferred"] = json!(deferred);
             return command_output(action_context, state_dir, "find", result, warnings, actions);
         }
-        let mut report = match cached_report(&store, &id, &snapshot, ReportRequest::Summary)? {
-            Some(report) => report,
-            None if !exclusive => continue,
-            None => report_command(&store, state_dir, ReportRequest::Summary)?,
-        };
-        let actions = report_actions(&report, ReportRequest::Summary);
+        let mut report =
+            match cached_report(&store, &id, &snapshot, ReportRequest::Summary, exclusive)? {
+                Some(report) => report,
+                None if !exclusive => continue,
+                None => report_command(&store, state_dir, ReportRequest::Summary)?,
+            };
+        let actions = check_actions(&report);
         report["scan_performed"] = json!(scanned);
         let previous = store.previous_full_scan_inventory(&id)?;
         report["changes_since_previous"] = comparison::summarize(&snapshot, previous.as_ref());
@@ -115,6 +116,29 @@ pub(super) fn read_command(
         );
     }
     unreachable!("exclusive recheck completes or returns an error")
+}
+
+fn check_actions(report: &Value) -> Vec<SuggestedAction> {
+    let mut actions = report_actions(report, ReportRequest::Summary);
+    if let Some(id) = report
+        .pointer("/group_review/items/0/finding_id")
+        .and_then(Value::as_str)
+    {
+        actions.retain(|action| {
+            action.action != "view_finding" || action.argv.get(3).is_none_or(|arg| arg != id)
+        });
+        actions.insert(
+            0,
+            action(
+                "view_finding",
+                &["report", "--finding", id, "--json"],
+                false,
+                false,
+                "named_group_selected",
+            ),
+        );
+    }
+    actions
 }
 
 fn refreshable(error: &anyhow::Error) -> bool {
@@ -329,6 +353,7 @@ pub(super) fn cached_report(
     scan_id: &ScanId,
     scan: &ScanResult,
     request: ReportRequest<'_>,
+    exclusive: bool,
 ) -> Result<Option<Value>> {
     if let Some(existing) = store.latest_report()? {
         if existing.scan_id == *scan_id
@@ -346,6 +371,15 @@ pub(super) fn cached_report(
                 || existing.summary["hermes_visibility"].is_object())
         {
             let mut report = existing.summary;
+            if !report["group_review"].is_object() {
+                if !exclusive {
+                    return Ok(None);
+                }
+                let findings = report["findings"].as_array().expect("validated Report");
+                let group_review = crate::query::group_review::summarize(scan, findings);
+                store.save_report_group_review(&existing.id, &group_review)?;
+                report["group_review"] = group_review;
+            }
             report["shared_adoption"] = json!(shared_adoption::guidance(scan, scan_id));
             restore_inferred_exposure_ids(&mut report, scan, scan_id, request)?;
             return Ok(Some(select_report_view(&report, request)));

@@ -114,7 +114,7 @@ fn dispatch(cli: &Cli, request: Value, initialized: &mut bool, ready: &mut bool)
                 "protocolVersion":version,
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"skillroster", "version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Local read-only Skill search and diagnostics. Pass project_root to find_skill for a call-scoped project search. For an explicit selection repeat project_root, require_snapshot, and require_project_digest from inspection. inspect_skills includes changes_since_previous with its comparison state and exposes planning.request_template on supported Findings; use CLI plan --stdin with schema_version:1, or plan --finding FINDING_ID [--core-limit N]. Shared adoption uses its separate template or plan --adopt-shared. Review the immutable Plan and obtain user confirmation before CLI apply PLAN_ID --json; never use init from an Agent. Failed load candidates remain in error.details.retrieval.matches; refine capability hints or choose a verified variant without treating ranking as authorization. No MCP tool mutates Agent files."
+                "instructions":"Use find_skill to look for existing local capabilities when the current Roster has no obvious match. Use inspect_skills for questions about installed Skills, forks, duplicates, or changes. Pass project_root to find_skill for a call-scoped project search. For an explicit selection repeat project_root, require_snapshot, and require_project_digest from inspection. inspect_skills includes group_review and changes_since_previous with its comparison state and exposes planning.request_template on supported Findings; use CLI plan --stdin with schema_version:1, or plan --finding FINDING_ID [--core-limit N]. Exact duplicates can use plan --finding FINDING_ID --keep-placement PLACEMENT_ID after the user chooses a source. Shared adoption uses its separate template or plan --adopt-shared. Review the immutable Plan and obtain user confirmation before CLI apply PLAN_ID --json; never use init from an Agent. Failed load candidates remain in error.details.retrieval.matches; refine capability hints or choose a verified variant without treating ranking as authorization. No MCP tool mutates Agent files."
             })
         }
         "ping" => json!({}),
@@ -148,7 +148,7 @@ fn tools() -> Value {
     json!([
         {
             "name":"find_skill",
-            "description":"Search local Skills for the verbatim task. Pass project_root to also search that project's .agents/skills and .claude/skills for this call. Use provenance and explicitly select an ambiguous variant. A project-scoped selection repeats project_root and require_project_digest from the inspection result. load=true returns complete SKILL.md only after path and fingerprint verification. Use specific capability hints for cross-language retrieval. Creates a read-only local Snapshot when needed.",
+            "description":"Search existing local Skills for the verbatim task when the current Roster has no obvious match. Pass project_root to also search that project's .agents/skills and .claude/skills for this call. Use provenance and explicitly select an ambiguous variant. A project-scoped selection repeats project_root and require_project_digest from the inspection result. load=true returns complete SKILL.md only after path and fingerprint verification. Use specific capability hints for cross-language retrieval. Creates a read-only local Snapshot when needed.",
             "inputSchema":{
                 "type":"object", "additionalProperties":false, "required":["task"],
                 "properties":{
@@ -167,7 +167,7 @@ fn tools() -> Value {
         },
         {
             "name":"inspect_skills",
-            "description":"Read-only local inventory, default-exposed metadata bytes, changes since the previous comparable Snapshot and up to three review Findings. Refreshes missing or invalidated/configuration-drifted Snapshots. Counts describe observed local files, not runtime tokens or Skill usefulness.",
+            "description":"Inspect installed Skills, forks, duplicates, and changes. Returns read-only local inventory, measured default-exposed metadata, named groups (group_review), changes_since_previous, and up to three review Findings. Refreshes missing or invalidated/configuration-drifted Snapshots. Counts describe observed local files, not runtime tokens or Skill usefulness.",
             "inputSchema":{"type":"object", "properties":{}, "additionalProperties":false},
             "annotations":annotations
         }

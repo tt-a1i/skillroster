@@ -81,6 +81,13 @@ are provided; run `npx skillroster check` to inspect (the npm release is current
 
 On the current development branch, `skillroster find --project . --load -- "review this pull request"` searches your user Skills together with the project's `.agents/skills` and `.claude/skills`. MCP clients can pass `project_root` to each `find_skill` call. Results identify each source and require an explicit choice for conflicting copies. Switching projects reuses the user Snapshot. After another tool installs or upgrades Skills, `check` and `inspect_skills` show what changed between comparable Snapshots, including default exposure.
 
+On the development branch, `check` names up to three same-name or
+exact-duplicate groups. MCP `inspect_skills` also returns `group_review`.
+Use `report --finding ID` for Agents, entrypoint paths, and Placement IDs.
+Add `--diff LEFT RIGHT` to compare verified entrypoints. For an actionable
+exact-duplicate group, use `plan --finding ID --keep-placement PLACEMENT_ID`
+to preview keeping the chosen original in place.
+
 ## The governance result at a glance
 
 On the same deterministic 120-Skill inventory, the public CLI acceptance path

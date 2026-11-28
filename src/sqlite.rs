@@ -1417,6 +1417,19 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) fn save_report_group_review(
+        &self,
+        id: &ReportId,
+        group_review: &serde_json::Value,
+    ) -> StorageResult<()> {
+        self.connection.execute(
+            "UPDATE reports SET summary_json = json_set(summary_json, '$.group_review', json(?2))
+             WHERE id = ?1",
+            params![id.as_str(), json(group_review)?],
+        )?;
+        Ok(())
+    }
+
     pub fn get_report(&self, id: &ReportId) -> StorageResult<Option<ReportRecord>> {
         let stored = self
             .connection
