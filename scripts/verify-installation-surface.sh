@@ -6,11 +6,13 @@ manifest="Cargo.toml"
 bootstrap="skill/skillroster/SKILL.md"
 installation="docs/installation.md"
 website="website/index.html"
+npm_readme="npm/README.md"
 
 published_version="$(awk -F '"' '/^[[:space:]]*version "/ { print $2; exit }' "$formula")"
 candidate_version="$(awk -F '"' '/^version = "/ { print $2; exit }' "$manifest")"
 bootstrap_version="$(awk -F '"' '/^[[:space:]]*bootstrap-version:/ { print $2; exit }' "$bootstrap")"
 published_revision="$(awk -F '"' '/^[[:space:]]*revision:/ { print $2; exit }' "$formula")"
+npm_published_version="$(sed -nE 's/^The public npm release is v([0-9]+\.[0-9]+\.[0-9]+)\..*$/\1/p' "$npm_readme")"
 
 [[ "$published_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "could not derive the published version from $formula" >&2
@@ -26,6 +28,10 @@ published_revision="$(awk -F '"' '/^[[:space:]]*revision:/ { print $2; exit }' "
 }
 [[ "$published_revision" =~ ^[0-9a-f]{40}$ ]] || {
   echo "could not derive the published revision from $formula" >&2
+  exit 1
+}
+[[ "$npm_published_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "could not derive the public npm version from $npm_readme" >&2
   exit 1
 }
 git cat-file -e "$published_revision^{commit}" 2>/dev/null || {
@@ -79,6 +85,10 @@ else
   reject_literal "$website" "SOURCE CANDIDATE v${candidate_version} · NOT YET PUBLISHED"
 fi
 require_literal "$website" "PUBLIC: CLI v${published_version} / BOOTSTRAP ${published_bootstrap_version}"
+require_literal "$installation" "The public npm release is v${npm_published_version}."
+require_literal "$website" "NPM v${npm_published_version}:"
+require_literal README.md "npm 当前版本为 v${npm_published_version}。"
+require_literal README.en.md "npm release is currently v${npm_published_version}."
 for npm_manifest in npm/package.json npm/platforms/*/package.json; do
   require_literal "$npm_manifest" "\"version\": \"${candidate_version}\""
 done

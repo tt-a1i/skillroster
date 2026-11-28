@@ -2,8 +2,8 @@ class Skillroster < Formula
   desc "Local skill governance for AI agents"
   homepage "https://github.com/tt-a1i/skillroster"
   url "https://github.com/tt-a1i/skillroster.git",
-      revision: "be78c570b2b21d5930d509753fbcb4e23efe9096"
-  version "1.9.1"
+      revision: "8863f1c55f7cf6b4d2065630abb984329df77625"
+  version "1.10.0"
   license "Apache-2.0"
 
   depends_on "rust" => :build
@@ -13,7 +13,7 @@ class Skillroster < Formula
   end
 
   test do
-    assert_match "skillroster 1.9.1", shell_output("#{bin}/skillroster --version")
+    assert_match "skillroster 1.10.0", shell_output("#{bin}/skillroster --version")
     assert_match "One library. The right roster for every agent.", shell_output("#{bin}/skillroster --help")
   end
 end

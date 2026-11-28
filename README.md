@@ -58,7 +58,7 @@ skillroster init --agent codex
 `init` 在终端展示完整安装或升级影响，按 Enter 确认、Esc 取消；成功后给出
 Receipt、撤销入口和可复制给 Agent 的一句话。只检查时无需初始化。
 
-v1.9.1 可通过 `brew install tt-a1i/skillroster/skillroster` 或
+v1.10.0 可通过 `brew install tt-a1i/skillroster/skillroster` 或
 [Release/Cargo/Windows](docs/installation.md) 安装。
 
 也可以选用本地只读 MCP，无需向各 Agent 的默认目录安装 Bootstrap：
@@ -74,10 +74,10 @@ codex mcp add skillroster -- skillroster mcp
 
 MCP 提供检索和诊断；修改仍走 CLI 的 Plan、确认、Apply、Receipt。
 [npx 包装方案与 Cursor 配置](docs/installation.md#optional-local-stdio-mcp)
-也已提供，可使用 `npx skillroster check`；npm 当前版本为 v1.9.1。
+也已提供，可使用 `npx skillroster check`。npm 当前版本为 v1.9.1。v1.10.0 的 npm 包待发布。
 已有用户可先用 `setup --check --json` 检查 Bootstrap 版本。
 
-### v1.10.0 源码候选体验
+### v1.10.0 新功能
 
 `skillroster find --project . --hint "review a Pull Request on GitHub" --load -- "审查 Pull Request"` 可在任务中同时检索用户 Skill 和当前项目的 `.agents/skills`、`.claude/skills`。MCP 调用 `find_skill` 时传入 `project_root` 即可切换项目。结果标明来源，同名不同内容需要显式选择。项目查询复用用户快照。外部工具安装或升级 Skill 后，`check` 和 `inspect_skills` 会对比最近两份可比快照，显示变更和默认暴露数。
 
@@ -194,11 +194,10 @@ SkillRoster 会报告这些边界，不会假设所有 Adapter 都一样。
 
 ## 项目状态
 
-v1.9.1 改进了检索、会话采样与本地新鲜度感知。
-
-当前公开版本为 **v1.9.1**，已覆盖发现、报告、检索、规划、Apply/Undo、恢复和 8 个直接 Agent Adapter。发布产物、受控验收与独立用户使用证据分别记录。
+当前公开版本为 **v1.10.0**，已覆盖发现、报告、检索、规划、Apply/Undo、恢复和 8 个直接 Agent Adapter。发布产物、受控验收与独立用户使用证据分别记录。
 
 - [最新版本](https://github.com/tt-a1i/skillroster/releases/latest)
+- [v1.10.0 发布收据](docs/acceptance/release-v1.10.0.md)
 - [v1.9.0 发布与平台证据](docs/acceptance/release-v1.9.0.md)
 - [v1.8.48 发布与平台证据](docs/acceptance/release-v1.8.48.md)
 - [验收记录](docs/acceptance.md)
