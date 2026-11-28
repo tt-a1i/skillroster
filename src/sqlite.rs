@@ -1388,7 +1388,7 @@ impl StateStore {
         for finding in findings {
             save_finding(&transaction, finding)?;
         }
-        retention::retire_superseded_reports(&transaction, &report.scan_id)?;
+        retention::retire_history(&transaction)?;
         transaction.commit()?;
         Ok(())
     }

@@ -94,32 +94,6 @@ pub(super) fn retire_history(connection: &Connection) -> StorageResult<()> {
     Ok(())
 }
 
-pub(super) fn retire_superseded_reports(
-    connection: &Connection,
-    scan_id: &crate::model::ScanId,
-) -> StorageResult<()> {
-    connection.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS retired_reports (
-            report_id TEXT PRIMARY KEY
-         ) WITHOUT ROWID;",
-    )?;
-    connection.execute(
-        "INSERT INTO retired_reports
-         SELECT id FROM (
-             SELECT id FROM reports
-             WHERE scan_id = ?1
-             ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 2
-         )
-         WHERE id NOT IN (SELECT report_id FROM plans WHERE report_id IS NOT NULL)
-           AND id NOT IN (
-               SELECT f.report_id
-               FROM findings f JOIN source_root_permissions p ON p.finding_id = f.id
-           )",
-        [scan_id.as_str()],
-    )?;
-    remove_retired_reports(connection)
-}
-
 fn remove_retired_reports(connection: &Connection) -> StorageResult<()> {
     connection.execute_batch(
         "DELETE FROM finding_evidence WHERE finding_id IN (

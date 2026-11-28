@@ -90,11 +90,17 @@ fn repeated_scans_reuse_indexed_bodies_and_retire_comparable_history() {
     let mut reports = Vec::new();
     let mut page_counts = Vec::new();
     let mut fts_changes = None;
-    for _ in 0..8 {
+    for generation in 0..8 {
         let scan = cli(&home, &state, &["scan", "--summary"]);
         snapshots.push(scan["snapshot_id"].as_str().unwrap().to_owned());
         reports.push(cli(&home, &state, &["report", "--full"]));
         let database = Connection::open(state.join("skillroster.db")).unwrap();
+        let retained = (generation + 1).min(2);
+        assert_eq!(
+            integer(&database, "SELECT COUNT(*) FROM scan_payloads"),
+            retained
+        );
+        assert_eq!(integer(&database, "SELECT COUNT(*) FROM reports"), retained);
         assert_eq!(integer(&database, "SELECT COUNT(*) FROM skill_bodies"), 80);
         assert_eq!(integer(&database, "SELECT COUNT(*) FROM skills_fts"), 80);
         assert_eq!(
@@ -119,8 +125,8 @@ fn repeated_scans_reuse_indexed_bodies_and_retire_comparable_history() {
         page_counts.push(integer(&database, "PRAGMA page_count"));
     }
     let database = Connection::open(state.join("skillroster.db")).unwrap();
-    assert_eq!(integer(&database, "SELECT COUNT(*) FROM scan_payloads"), 3);
-    assert_eq!(integer(&database, "SELECT COUNT(*) FROM reports"), 3);
+    assert_eq!(integer(&database, "SELECT COUNT(*) FROM scan_payloads"), 2);
+    assert_eq!(integer(&database, "SELECT COUNT(*) FROM reports"), 2);
     assert_eq!(
         integer(
             &database,
@@ -264,6 +270,41 @@ Verify applied Snapshot history after ordinary retirement.
     let undone = cli(&home, &state, &["undo", receipt]);
     assert_eq!(undone["verification"], "passed");
     assert_eq!(fs::read_to_string(skill).unwrap(), original);
+}
+
+#[test]
+fn permission_keeps_its_snapshot_report_and_finding() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    fs::create_dir_all(home.join(".codex/skills")).unwrap();
+    let scan = cli(&home, &state, &["scan", "--summary"]);
+    let snapshot = scan["snapshot_id"].as_str().unwrap();
+    let report = cli(&home, &state, &["report", "--full"]);
+    let finding_id = finding(&report, "five_stage_usage_evidence");
+    let db = Connection::open(state.join("skillroster.db")).unwrap();
+    db.execute(
+        "INSERT INTO source_root_permissions (id, canonical_path, finding_id, snapshot_id, identity_json, granted_at) VALUES ('sroot_fixture', '/fixture', ?1, ?2, '\"Unavailable\"', 0)",
+        [finding_id, snapshot],
+    ).unwrap();
+    for _ in 0..4 {
+        cli(&home, &state, &["scan", "--summary"]);
+        cli(&home, &state, &["report", "--summary"]);
+    }
+    assert_eq!(
+        integer(&db, "SELECT COUNT(*) FROM source_root_permissions"),
+        1
+    );
+    assert_eq!(integer(&db, "SELECT COUNT(*) FROM scan_payloads"), 3);
+    assert_eq!(integer(&db, "SELECT COUNT(*) FROM reports"), 3);
+    assert_eq!(
+        cli(&home, &state, &["report", "--finding", finding_id])["id"],
+        finding_id
+    );
+    assert_eq!(
+        integer(&db, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+        0
+    );
 }
 
 #[test]
