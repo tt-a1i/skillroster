@@ -437,6 +437,10 @@ fn scan(value: &Value, lines: &mut Vec<String>, width: usize) {
 }
 
 fn report(value: &Value, lines: &mut Vec<String>, width: usize) {
+    if let Some(pair) = value.get("pair") {
+        check::routing_overlap_detail(value, pair, lines, width);
+        return;
+    }
     if value.get("id").and_then(Value::as_str).is_some()
         && value.get("title").and_then(Value::as_str).is_some()
     {
@@ -775,6 +779,10 @@ fn finding_list(value: &Value, lines: &mut Vec<String>, width: usize) {
 }
 
 fn finding_report(value: &Value, lines: &mut Vec<String>, width: usize) {
+    if let Some(diff) = value.get("entrypoint_diff") {
+        finding_diff(diff, lines, width);
+        return;
+    }
     fact(
         lines,
         "Finding",
@@ -868,8 +876,15 @@ fn finding_report(value: &Value, lines: &mut Vec<String>, width: usize) {
     } else if value["resolution"]["decision"].as_str() == Some("choose_same_name_variant") {
         lines.push(String::new());
         lines.push("  Variants requiring a choice".into());
+        let comparison = &value["resolution"]["entrypoint_comparison"];
+        if !comparison.is_null() {
+            lines.push(format!(
+                "  {}",
+                difference_label(&comparison["difference_scope"])
+            ));
+        }
         if let Some(variants) = value["resolution"]["variants"].as_array() {
-            for variant in variants.iter().take(5) {
+            for variant in variants {
                 let digest = variant["content_digests"]
                     .as_array()
                     .and_then(|digests| digests.first())
@@ -888,6 +903,27 @@ fn finding_report(value: &Value, lines: &mut Vec<String>, width: usize) {
                     .unwrap_or_else(|| "source-only".into());
                 let label = format!("  {} · {agents}", take_width(digest, 12, false));
                 lines.push(middle_truncate(&label, width));
+                if let Some(observations) = variant["observations"].as_array() {
+                    for placement in observations {
+                        let path = format!(
+                            "{} · {}",
+                            placement["agent"]
+                                .as_str()
+                                .map(core_agent_label)
+                                .unwrap_or("source-only"),
+                            terminal_text(&text(placement, "path"))
+                        );
+                        lines.push(format!(
+                            "    {}",
+                            middle_truncate(&path, width.saturating_sub(4))
+                        ));
+                        lines.push(format!("    {}", text(placement, "placement_id")));
+                    }
+                    if variant["observations_truncated"] == true {
+                        lines.push("    More placements are available with --full.".into());
+                    }
+                    continue;
+                }
                 if let Some(path) = variant["paths"]
                     .as_array()
                     .and_then(|paths| paths.first())
@@ -910,9 +946,32 @@ fn finding_report(value: &Value, lines: &mut Vec<String>, width: usize) {
         if value["resolution"]["variants_truncated"].as_bool() == Some(true) {
             lines.push("  Additional variants require --full pagination".into());
         }
+        if let Some(argv) = value.pointer("/resolution/diff_argv") {
+            command_hint(lines, "Compare:", argv, None);
+        }
         lines.extend(summary(
             "Blocked · choose one canonical variant first",
             "Compare the reported paths before authoring a Plan",
+        ));
+    } else if let Some(choices) = value["planning"]["keep_placement_choices"].as_array() {
+        lines.push(String::new());
+        lines.push("  Choose the physical source to keep".into());
+        for choice in choices {
+            lines.push(format!(
+                "  {}",
+                middle_truncate(
+                    &terminal_text(&text(choice, "path")),
+                    width.saturating_sub(2)
+                )
+            ));
+            command_hint(lines, "  Preview:", &choice["preview_argv"], Some(width));
+        }
+        if value["planning"]["keep_placement_choices_truncated"] == true {
+            lines.push("  More physical sources are available with --full.".into());
+        }
+        lines.extend(summary(
+            "Read-only · no Agent files changed",
+            "Choose the source path before preparing a Plan.",
         ));
     } else if value["planning"]["decision"].as_str() == Some("resolve_source_dependency") {
         lines.push(String::new());
@@ -934,6 +993,236 @@ fn finding_report(value: &Value, lines: &mut Vec<String>, width: usize) {
             "Read-only · no Agent files changed",
             "Use --full only when exact complete records are needed",
         ));
+    }
+}
+
+fn difference_label(scope: &Value) -> &'static str {
+    match scope.as_str() {
+        Some("entrypoint_content") => "SKILL.md differs",
+        Some("supporting_package_files") => "Same SKILL.md · supporting files differ",
+        _ => "Difference scope unknown",
+    }
+}
+
+fn finding_diff(diff: &Value, lines: &mut Vec<String>, width: usize) {
+    let digest = |key| {
+        let id = diff[key].as_str().unwrap_or_default();
+        id.strip_prefix("placement_").unwrap_or(id)
+    };
+    let left = digest("left_placement_id");
+    let right = digest("right_placement_id");
+    let short_length = 12.max(
+        left.chars()
+            .zip(right.chars())
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1,
+    );
+    for (side, label, id) in [("left", "Left  (-)", left), ("right", "Right (+)", right)] {
+        let agent = diff[side]["agent"]
+            .as_str()
+            .map_or("Source only", core_agent_label);
+        let prefix = format!("{label}  {agent:<6} · ");
+        let path = terminal_text(&text(&diff[side], "entrypoint"));
+        let budget = width.saturating_sub(display_width(&prefix));
+        let path = if display_width(&path) <= budget {
+            path
+        } else {
+            let tail = (budget / 2).max("SKILL.md".len());
+            format!(
+                "{}…{}",
+                take_width(&path, budget.saturating_sub(tail + 1), false),
+                take_width(&path, tail, true)
+            )
+        };
+        lines.push(format!("{prefix}{path}"));
+        let short_id = id.chars().take(short_length).collect::<String>();
+        lines.push(format!("           placement_{short_id}"));
+    }
+    match diff["state"].as_str() {
+        Some("supporting_package_files") => {
+            lines.push("Same SKILL.md · supporting files differ.".into());
+        }
+        Some("identical_package") => lines.push("Identical package.".into()),
+        _ => {
+            lines.push("SKILL.md differs.".into());
+            let mut clipped = false;
+            let mut output_bytes = lines.iter().map(|line| line.len() + 1).sum::<usize>();
+            let notice = "Diff preview truncated.";
+            'hunks: for hunk in diff["hunks"].as_array().into_iter().flatten() {
+                let mut left = hunk["left_start_line"].as_u64().unwrap_or_default();
+                let mut right = hunk["right_start_line"].as_u64().unwrap_or_default();
+                let header = format!("@@ left {left} · right {right} @@");
+                output_bytes += header.len() + 1;
+                if output_bytes + notice.len() + 1 > 8 * 1024 {
+                    clipped = true;
+                    break;
+                }
+                lines.push(header);
+                for line in hunk["lines"].as_array().into_iter().flatten() {
+                    let (marker, number) = if line["marker"] == "-" {
+                        ("-", &mut left)
+                    } else {
+                        ("+", &mut right)
+                    };
+                    let prefix = format!("{marker}{number:>5}  ");
+                    *number += 1;
+                    let mut content = terminal_text(&text(line, "text"));
+                    if line["has_newline"] == false {
+                        content.push_str(" [no newline]");
+                    }
+                    let budget = width.saturating_sub(display_width(&prefix));
+                    clipped |= display_width(&content) > budget;
+                    let row = format!("{prefix}{}", middle_truncate(&content, budget));
+                    output_bytes += row.len() + 1;
+                    if output_bytes + notice.len() + 1 > 8 * 1024 {
+                        clipped = true;
+                        break 'hunks;
+                    }
+                    lines.push(row);
+                }
+            }
+            if diff["truncated"] == true || clipped {
+                lines.push(notice.into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn diff_headers_keep_endpoints_direction_and_distinct_ids_at_each_width() {
+    let long_path = format!("/root/{}\u{1b}/fork/SKILL.md", "長いdirname/".repeat(12));
+    for state in [
+        "entrypoint_content",
+        "supporting_package_files",
+        "identical_package",
+    ] {
+        for width in [60, 80, 120] {
+            for reversed in [false, true] {
+                let codex = serde_json::json!({"agent":"codex","entrypoint":long_path});
+                let source = serde_json::json!({"agent":null,"entrypoint":"/source/SKILL.md"});
+                let codex_id = "placement_1234567890ab000";
+                let source_id = "placement_1234567890ab100";
+                let (left, right, left_id, right_id) = if reversed {
+                    (source, codex, source_id, codex_id)
+                } else {
+                    (codex, source, codex_id, source_id)
+                };
+                let diff = serde_json::json!({
+                    "left":left,"right":right,"left_placement_id":left_id,"right_placement_id":right_id,
+                    "state":state,"hunks":[{"left_start_line":1,"right_start_line":1,
+                        "lines":[{"marker":"-","text":"old","has_newline":true},{"marker":"+","text":"new","has_newline":true}]}]
+                });
+                let mut lines = Vec::new();
+                finding_diff(&diff, &mut lines, width);
+                assert!(lines[0].starts_with("Left  (-)"));
+                assert!(lines[2].starts_with("Right (+)"));
+                assert!(
+                    lines.iter().all(|line| display_width(line) <= width),
+                    "{lines:?}"
+                );
+                assert!(lines.iter().all(|line| !line.contains('\u{1b}')));
+                assert!(lines[0].ends_with("SKILL.md") && lines[2].ends_with("SKILL.md"));
+                let (codex_line, source_line) = if reversed { (2, 0) } else { (0, 2) };
+                assert!(lines[codex_line].contains("Codex") && lines[codex_line].contains('…'));
+                assert!(lines[source_line].contains("Source only · /source/SKILL.md"));
+                assert!(lines[1].ends_with(&left_id[..23]) && lines[3].ends_with(&right_id[..23]));
+            }
+        }
+    }
+}
+
+fn terminal_text(value: &str) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+fn command_hint(lines: &mut Vec<String>, label: &str, argv: &Value, width: Option<usize>) {
+    let Some(args) = argv.as_array() else { return };
+    if args
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|arg| terminal_text(arg) != arg)
+    {
+        lines.push(format!("{label} use argv from --json."));
+        return;
+    }
+    let width = width.unwrap_or(usize::MAX);
+    let continuation = if cfg!(windows) { '\x60' } else { '\\' };
+    let mut line = label.to_owned();
+    let mut has_arg = false;
+    for (index, arg) in args.iter().filter_map(Value::as_str).enumerate() {
+        let quoted = quote_command_arg(arg, index == 0);
+        if display_width(&line) + 1 + display_width(&quoted) + 2 > width {
+            if has_arg {
+                line.push(' ');
+                line.push(continuation);
+            }
+            lines.push(line);
+            line = "  ".into();
+        } else {
+            line.push(' ');
+        }
+        if display_width(&line) + display_width(&quoted) + 2 > width {
+            // Keep a long path copyable. POSIX joins adjacent quoted words,
+            // while PowerShell joins string literals inside an expression.
+            let (join, close) = if cfg!(windows) {
+                line.push_str(if index == 0 { "& (" } else { "(" });
+                (" + \x60", ")")
+            } else {
+                ("\\", "")
+            };
+            let quote_piece = |piece: &str| {
+                if cfg!(windows) {
+                    format!("'{}'", piece.replace('\'', "''"))
+                } else {
+                    quote_command_arg(piece, false)
+                }
+            };
+            let mut remainder = arg;
+            while display_width(&line) + display_width(&quote_piece(remainder)) + close.len() + 2
+                > width
+            {
+                let budget = width.saturating_sub(display_width(&line) + join.len());
+                let mut piece = take_width(remainder, budget, false);
+                while display_width(&quote_piece(&piece)) > budget {
+                    piece.pop();
+                }
+                line.push_str(&quote_piece(&piece));
+                line.push_str(join);
+                lines.push(std::mem::take(&mut line));
+                remainder = &remainder[piece.len()..];
+            }
+            line.push_str(&quote_piece(remainder));
+            line.push_str(close);
+        } else {
+            line.push_str(&quoted);
+        }
+        has_arg = true;
+    }
+    lines.push(line);
+}
+
+fn quote_command_arg(arg: &str, executable: bool) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-:".contains(&byte))
+    {
+        arg.to_owned()
+    } else if cfg!(windows) {
+        let prefix = if executable { "& " } else { "" };
+        format!("{prefix}'{}'", arg.replace('\'', "''"))
+    } else {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
     }
 }
 
@@ -1213,6 +1502,33 @@ fn metadata_footprint(value: &Value, lines: &mut Vec<String>, width: usize) {
 }
 
 fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
+    fn origin_labels(value: &Value) -> String {
+        value["provenance"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|origin| {
+                let scope = origin["scope"].as_str()?;
+                Some(match origin["agent"].as_str() {
+                    Some(agent) => format!("{scope} · {agent}"),
+                    None => scope.into(),
+                })
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    if let Some(root) = value
+        .pointer("/project_overlay/root")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!(
+            "  Project {}",
+            middle_truncate(root, width.saturating_sub(10))
+        ));
+    }
     if let Some(items) = value.get("matches").and_then(Value::as_array) {
         for (index, item) in items.iter().enumerate() {
             let path = item
@@ -1289,6 +1605,7 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                                 Some("inspect incomplete package inventory".into())
                             }
                             Some("report_required") => Some("current Report required".into()),
+                            Some("project_overlay") => Some("choose an exact variant".into()),
                             _ => None,
                         }
                     })
@@ -1323,6 +1640,7 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                                 .join(", ")
                         })
                         .filter(|providers| !providers.is_empty());
+                    let origins = origin_labels(variant);
                     let label = if let Some(providers) = providers {
                         let management = if variant
                             .get("governable")
@@ -1333,7 +1651,13 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                         } else {
                             "read-only"
                         };
-                        format!("plugin {providers} · {management}")
+                        if origins.is_empty() {
+                            format!("plugin {providers} · {management}")
+                        } else {
+                            format!("{origins} · plugin {providers} · {management}")
+                        }
+                    } else if !origins.is_empty() {
+                        format!("{origins} · roster {}", text(variant, "roster_state"))
                     } else {
                         let agents = variant
                             .get("agents")
@@ -1365,6 +1689,13 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                     ));
                 }
             } else {
+                let origins = origin_labels(item);
+                if !origins.is_empty() {
+                    lines.push(format!(
+                        "     {}",
+                        middle_truncate(&origins, width.saturating_sub(5))
+                    ));
+                }
                 lines.push(format!(
                     "     {}",
                     middle_truncate(path, width.saturating_sub(5))
@@ -1400,6 +1731,7 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                 "Inspect incomplete package inventory; rescan alone is not sufficient"
             }
             Some("report_required") => "Materialize the current Report before choosing a variant",
+            Some("project_overlay") => "Compare provenance and choose the intended variant",
             Some("available") => "Inspect the linked Finding before loading an exact variant",
             Some("finding_unavailable") => {
                 "Inspect current layout Findings before choosing a variant"
@@ -1485,6 +1817,9 @@ fn plan(value: &Value, lines: &mut Vec<String>, width: usize) {
                     "Replace with link",
                     middle_truncate(path, width.saturating_sub(25)),
                 );
+            }
+            if let Some(count) = item["replacement_path_count"].as_u64() {
+                fact(lines, "Paths replaced", format!("{count} → links"));
             }
             let remaining = item["replacement_path_count"]
                 .as_u64()

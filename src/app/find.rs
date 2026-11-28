@@ -1,9 +1,83 @@
 use super::*;
+use project_find::{ProjectOverlay, is_project, placement_provenance};
+
+pub(super) fn require_find_id(
+    args: &crate::cli::FindArgs,
+    scan_id: &ScanId,
+    project: Option<&ProjectOverlay>,
+) -> Result<()> {
+    if let Some(expected) = args.require_snapshot.as_deref() {
+        let expected = ScanId::parse(expected.to_owned())?;
+        if &expected != scan_id {
+            let mut retry_argv = find_action_argv(
+                &args.task,
+                &normalize_retrieval_hints(&args.hints),
+                FindActionKind::InspectVariants {
+                    limit: usize::from(args.limit),
+                },
+                Some(scan_id),
+            );
+            if let Some(project) = project {
+                project.bind_argv(&mut retry_argv, false);
+            }
+            return Err(FindSnapshotChanged {
+                expected_snapshot_id: expected,
+                actual_snapshot_id: scan_id.clone(),
+                retry_argv,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_project_find_request(
+    args: &crate::cli::FindArgs,
+    scan_id: Option<&ScanId>,
+    project: &ProjectOverlay,
+) -> Result<()> {
+    let expected = args.require_project_digest.as_deref();
+    let explicitly_selected =
+        args.load && (args.variant_skill_id.is_some() || args.variant_placement_id.is_some());
+    let code = if (args.load || expected.is_some()) && !project.complete {
+        "find_project_overlay_incomplete"
+    } else if expected.is_some_and(|digest| digest != project.digest) {
+        "find_project_digest_changed"
+    } else if explicitly_selected && expected.is_none() {
+        "find_project_digest_required"
+    } else if explicitly_selected && args.require_snapshot.is_none() {
+        "find_project_snapshot_required"
+    } else {
+        return Ok(());
+    };
+    let mut retry_argv = find_action_argv(
+        &args.task,
+        &normalize_retrieval_hints(&args.hints),
+        FindActionKind::InspectVariants {
+            limit: usize::from(args.limit),
+        },
+        scan_id,
+    );
+    if scan_id.is_none() {
+        retry_argv.insert(1, "--refresh".into());
+    }
+    project.bind_argv(&mut retry_argv, false);
+    Err(error::ProjectFindBlocked {
+        code,
+        project: project.facts(),
+        expected_digest: expected.map(str::to_owned),
+        retry_argv,
+    }
+    .into())
+}
 
 pub(super) fn find_command(
     store: &StateStore,
     state_dir: &Path,
     args: &crate::cli::FindArgs,
+    scan_id: ScanId,
+    mut scan: ScanResult,
+    project: Option<&ProjectOverlay>,
 ) -> Result<(Value, Vec<SuggestedAction>)> {
     let task = args.task.as_str();
     let hints = args.hints.as_slice();
@@ -11,7 +85,6 @@ pub(super) fn find_command(
     let load = args.load;
     let variant_skill_id = args.variant_skill_id.as_deref();
     let variant_placement_id = args.variant_placement_id.as_deref();
-    let required_snapshot_id = args.require_snapshot.as_deref();
     if (variant_skill_id.is_some() || variant_placement_id.is_some()) && !load {
         return Err(SkillLoadBlocked {
             reason: "variant_selector_requires_load",
@@ -28,24 +101,18 @@ pub(super) fn find_command(
         .into());
     }
     let retrieval_hints = normalize_retrieval_hints(hints);
-    let (scan_id, scan) = latest_scan(store)?;
-    if let Some(expected) = required_snapshot_id {
-        let expected = ScanId::parse(expected.to_owned())?;
-        if expected != scan_id {
-            return Err(FindSnapshotChanged {
-                expected_snapshot_id: expected,
-                actual_snapshot_id: scan_id.clone(),
-                retry_argv: find_action_argv(
-                    task,
-                    &retrieval_hints,
-                    FindActionKind::InspectVariants { limit },
-                    Some(&scan_id),
-                ),
-            }
-            .into());
+    let inspect_argv = |limit| {
+        let mut argv = find_action_argv(
+            task,
+            &retrieval_hints,
+            FindActionKind::InspectVariants { limit },
+            Some(&scan_id),
+        );
+        if let Some(project) = project {
+            project.bind_argv(&mut argv, false);
         }
-    }
-    require_content_identity(&scan)?;
+        argv
+    };
     let retrieval_query = crate::query::RetrievalQuery::from_task_and_hints(
         task,
         retrieval_hints.iter().map(String::as_str),
@@ -56,20 +123,35 @@ pub(super) fn find_command(
         .into_iter()
         .map(|id| id.to_string())
         .collect::<std::collections::BTreeSet<_>>();
+    if let Some(project) = project {
+        candidate_ids.extend(project.skills.iter().map(|skill| skill.id.clone()));
+        project.merge(&mut scan);
+    }
     let mut routable_ids = scan
         .skills
         .iter()
         .map(|skill| skill.id.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let roster = store.roster_states()?;
+    let states = |id: &str| roster.get(id).map(Vec::as_slice).unwrap_or_default();
     let mut archived_ids = BTreeSet::new();
-    for skill_id in routable_ids.clone() {
-        let id = SkillId::parse(skill_id.clone())?;
-        let states = store.roster_states_for_skill(&id)?;
-        if !states.is_empty() && states.iter().all(|state| *state == RosterState::Archived) {
-            routable_ids.remove(&skill_id);
-            archived_ids.insert(skill_id);
+    routable_ids.retain(|id| {
+        let current = states(id);
+        let archived =
+            !current.is_empty() && current.iter().all(|state| *state == RosterState::Archived);
+        if archived {
+            archived_ids.insert(id.clone());
         }
-    }
+        !archived
+    });
+    let retrieval = |matches: &[crate::query::FindMatch]| {
+        let mut value = blocked_retrieval(&scan_id, task, &retrieval_hints, matches);
+        bind_provenance(&scan, &routable_ids, &mut value);
+        if let Some(project) = project {
+            value["project_overlay"] = project.facts();
+        }
+        value
+    };
     if crate::query::contains_cjk(retrieval_query.text()) {
         candidate_ids.extend(routable_ids.iter().cloned());
     }
@@ -113,8 +195,7 @@ pub(super) fn find_command(
     for found in &mut matches {
         let mut drifted_variants = 0_usize;
         if found.variants.is_empty() {
-            let skill_id = SkillId::parse(found.skill_id.clone())?;
-            found.roster_state = current_roster_state(&store.roster_states_for_skill(&skill_id)?);
+            found.roster_state = current_roster_state(states(&found.skill_id));
             let current = current_readable_skill_paths_with_observations(
                 &scan,
                 state_dir,
@@ -125,9 +206,7 @@ pub(super) fn find_command(
             drifted_variants += usize::from(current.drifted);
         } else {
             for variant in &mut found.variants {
-                let skill_id = SkillId::parse(variant.skill_id.clone())?;
-                variant.roster_state =
-                    current_roster_state(&store.roster_states_for_skill(&skill_id)?);
+                variant.roster_state = current_roster_state(states(&variant.skill_id));
                 let current = current_readable_skill_paths_with_observations(
                     &scan,
                     state_dir,
@@ -221,12 +300,7 @@ pub(super) fn find_command(
             expected_digest: None,
             actual_digest: None,
             retry_argv: None,
-            retrieval: Some(blocked_retrieval(
-                &scan_id,
-                task,
-                &retrieval_hints,
-                &matches,
-            )),
+            retrieval: Some(retrieval(&matches)),
         }
         .into());
     }
@@ -237,7 +311,7 @@ pub(super) fn find_command(
             .first()
             .map(|ranked| {
                 select_top_match_variant(
-                    store,
+                    &roster,
                     &scan,
                     &routable_ids,
                     ranked,
@@ -246,9 +320,7 @@ pub(super) fn find_command(
                 )
             })
             .transpose()
-            .map_err(|error| {
-                attach_blocked_retrieval(error, &scan_id, task, &retrieval_hints, &matches)
-            })?
+            .map_err(|error| attach_blocked_retrieval(error, || retrieval(&matches)))?
     } else {
         None
     };
@@ -288,20 +360,8 @@ pub(super) fn find_command(
                     .collect(),
                 expected_digest: None,
                 actual_digest: None,
-                retrieval: Some(blocked_retrieval(
-                    &scan_id,
-                    task,
-                    &retrieval_hints,
-                    &matches,
-                )),
-                retry_argv: Some(find_action_argv(
-                    task,
-                    &retrieval_hints,
-                    FindActionKind::InspectVariants {
-                        limit: limit.max(5),
-                    },
-                    Some(&scan_id),
-                )),
+                retrieval: Some(retrieval(&matches)),
+                retry_argv: Some(inspect_argv(limit.max(5))),
             }
             .into());
         }
@@ -309,34 +369,17 @@ pub(super) fn find_command(
     let loaded_skill = if load && !matches.is_empty() {
         let ranked = &matches[0];
         let ambiguity_retry_argv =
-            (ranked.variant_count != 1 && variant_skill_id.is_none()).then(|| {
-                find_action_argv(
-                    task,
-                    &retrieval_hints,
-                    FindActionKind::InspectVariants { limit },
-                    Some(&scan_id),
-                )
-            });
+            (ranked.variant_count != 1 && variant_skill_id.is_none()).then(|| inspect_argv(limit));
         let selected = selected_match
             .as_ref()
             .expect("nonempty load selection validated above");
-        let retry_argv = find_action_argv(
-            task,
-            &retrieval_hints,
-            FindActionKind::InspectVariants { limit },
-            Some(&scan_id),
-        );
+        let retry_argv = inspect_argv(limit);
         let choice = declared_content_choice(&scan, state_dir, &selected.skill_id, 10);
         if variant_placement_id.is_none() && choice["content_selection_required"] == true {
             return Err(error::DeclaredIdentityContentAmbiguous {
                 skill_id: selected.skill_id.clone(),
                 content_choice: choice,
-                retrieval: Some(blocked_retrieval(
-                    &scan_id,
-                    task,
-                    &retrieval_hints,
-                    &matches,
-                )),
+                retrieval: Some(retrieval(&matches)),
                 retry_argv,
             }
             .into());
@@ -349,9 +392,7 @@ pub(super) fn find_command(
             ambiguity_retry_argv,
             variant_placement_id,
         )
-        .map_err(|error| {
-            attach_blocked_retrieval(error, &scan_id, task, &retrieval_hints, &matches)
-        })?;
+        .map_err(|error| attach_blocked_retrieval(error, || retrieval(&matches)))?;
         if variant_skill_id.is_some() || variant_placement_id.is_some() {
             loaded["selection"]["ranking_evidence_scope"] = json!("ranked_capability_group");
             loaded["selection"]["variant_selection"] = json!({
@@ -374,6 +415,10 @@ pub(super) fn find_command(
     {
         let next = found.variant_finding.as_ref();
         warnings.push(match next.and_then(|reference| reference.finding_id.as_deref()) {
+            _ if next.is_some_and(|reference| matches!(reference.state, crate::query::VariantFindingState::ProjectOverlay)) => format!(
+                "{} represents {} same-name Skill variants; compare their provenance and select the intended variant",
+                found.name, found.variant_count
+            ),
             Some(finding_id) => format!(
                 "{} represents {} same-name Skill variants; inspect Finding {finding_id} before choosing content",
                 found.name, found.variant_count
@@ -412,7 +457,7 @@ pub(super) fn find_command(
             ),
         });
     }
-    if !load {
+    if !load && project.is_none_or(|project| project.complete) {
         if let Some(found) = matches.first().filter(|found| {
             found.variant_count > 1
                 && !matches!(
@@ -447,6 +492,9 @@ pub(super) fn find_command(
                 .into(),
         );
     }
+    if project.is_some_and(|project| !project.complete) {
+        warnings.push("Project Skill discovery was incomplete. Inspect the project root details before loading a match".into());
+    }
     warnings.sort();
     warnings.dedup();
     let mut result = json!({
@@ -471,11 +519,24 @@ pub(super) fn find_command(
         task,
         &retrieval_hints,
         &matches,
-        !load,
+        !load && project.is_none_or(|project| project.complete),
         &mut result,
         &mut actions,
         &mut observations,
     )?;
+    bind_provenance(&scan, &routable_ids, &mut result);
+    if let Some(project) = project {
+        result["project_overlay"] = project.facts();
+        for action in &mut actions {
+            if action
+                .argv
+                .get(1)
+                .is_some_and(|argument| argument == "find")
+            {
+                project.bind_argv(&mut action.argv, action.action.starts_with("load_exact_"));
+            }
+        }
+    }
     for (found, value) in matches
         .iter()
         .zip(result["matches"].as_array_mut().unwrap())
@@ -530,6 +591,9 @@ pub(super) fn find_command(
             }
             if found.paths.is_empty() {
                 reasons.push("current_path_unavailable");
+            }
+            if project.is_some_and(|project| !project.complete) {
+                reasons.push("find_project_overlay_incomplete");
             }
             value["load_readiness"] = json!({
                 "state": if reasons.is_empty() { "verification_required" } else { "blocked" },
@@ -769,9 +833,13 @@ pub(super) fn bind_variant_findings(
     matches: &mut [crate::query::FindMatch],
     observations: &mut content_choice::FindReadObservations,
 ) -> Result<(Vec<SuggestedAction>, bool)> {
-    let report = store
-        .latest_report()?
-        .filter(|report| report.scan_id == *scan_id);
+    let report = if matches.iter().any(|found| found.variant_count > 1) {
+        store
+            .latest_report()?
+            .filter(|report| report.scan_id == *scan_id)
+    } else {
+        None
+    };
     let mut actions = Vec::new();
     let mut action_argvs = BTreeSet::new();
     let mut rescan_required = false;
@@ -788,6 +856,22 @@ pub(super) fn bind_variant_findings(
             .filter(|skill| routable_ids.contains(&skill.id))
             .map(|skill| skill.id.clone())
             .collect::<BTreeSet<_>>();
+        if scan
+            .placements
+            .iter()
+            .any(|placement| variant_ids.contains(&placement.skill_id) && is_project(placement))
+        {
+            found.variant_finding = Some(crate::query::VariantFindingReference {
+                state: crate::query::VariantFindingState::ProjectOverlay,
+                reason_code: crate::query::VariantFindingReason::ProjectOverlayVariants,
+                snapshot_id: scan_id.to_string(),
+                report_id: None,
+                finding_id: None,
+                resolution: Some("choose_exact_variant".into()),
+                argv: Vec::new(),
+            });
+            continue;
+        }
         let mut variant_drifted = false;
         let mut source_confirmation_variant_ids = BTreeSet::new();
         for skill_id in &variant_ids {
@@ -1098,13 +1182,75 @@ fn blocked_retrieval(
 
 fn attach_blocked_retrieval(
     mut error: anyhow::Error,
-    scan_id: &ScanId,
-    task: &str,
-    hints: &[String],
-    matches: &[crate::query::FindMatch],
+    retrieval: impl FnOnce() -> Value,
 ) -> anyhow::Error {
     if let Some(blocked) = error.downcast_mut::<SkillLoadBlocked>() {
-        blocked.retrieval = Some(blocked_retrieval(scan_id, task, hints, matches));
+        blocked.retrieval = Some(retrieval());
     }
     error
+}
+
+fn bind_provenance(scan: &ScanResult, routable_ids: &BTreeSet<String>, result: &mut Value) {
+    fn bind(scan: &ScanResult, value: &mut Value, ids: &BTreeSet<String>, name: &str) {
+        let paths = value["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>();
+        let mut placements = scan
+            .placements
+            .iter()
+            .filter(|placement| ids.contains(&placement.skill_id))
+            .filter(|placement| {
+                scan.observed_skill_for_placement(placement)
+                    .is_none_or(|skill| skill.name.trim().to_lowercase() == name)
+            })
+            .collect::<Vec<_>>();
+        placements.sort_by_key(|p| {
+            (
+                !paths.contains(p.entrypoint.to_str().unwrap_or_default()),
+                !p.default_exposed,
+                &p.entrypoint,
+            )
+        });
+        value["provenance"] = json!(
+            placements
+                .iter()
+                .take(20)
+                .map(|placement| placement_provenance(placement))
+                .collect::<Vec<_>>()
+        );
+        value["provenance_truncated"] = json!(placements.len() > 20);
+    }
+    for matched in result["matches"].as_array_mut().into_iter().flatten() {
+        let name = matched["name"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let mut ids = matched["skill_id"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if matched["variant_count"]
+            .as_u64()
+            .is_some_and(|count| count > 1)
+        {
+            ids.extend(
+                scan.routing_skills()
+                    .filter(|skill| {
+                        routable_ids.contains(&skill.id) && skill.name.trim().to_lowercase() == name
+                    })
+                    .map(|skill| skill.id.clone()),
+            );
+        }
+        for variant in matched["variants"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = variant["skill_id"].as_str().map(str::to_owned) {
+                bind(scan, variant, &BTreeSet::from([id]), &name);
+            }
+        }
+        bind(scan, matched, &ids, &name);
+    }
 }

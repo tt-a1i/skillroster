@@ -166,6 +166,119 @@ pub(super) fn validate(
     Ok(true)
 }
 
+/// Recheck supported local roots immediately before moving shared packages.
+pub(super) fn validate_live_consumers(plan: &PreparedPlan, scan: &ScanResult) -> Result<()> {
+    let shared = shared_root(scan)?;
+    let home = shared
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| anyhow!("Invalid shared root"))?;
+    let sources = plan
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            change::Operation::MoveRecoverable { source, target, .. }
+                if target.starts_with(plan.state_dir.join("library")) =>
+            {
+                Some(source)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let covered = plan
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            change::Operation::MoveRecoverable { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut pending = harness::known_agent_roots(home)
+        .into_iter()
+        .flat_map(|roots| roots.skill_roots)
+        .filter(|root| root != &shared.path)
+        .map(|root| (root, 0usize))
+        .collect::<Vec<_>>();
+    let mut visited = 0usize;
+    let mut root_bindings = Vec::new();
+    while let Some((path, depth)) = pending.pop() {
+        visited += 1;
+        if visited > 100_000 || depth > 64 {
+            bail!("plan_drifted: supported Agent root inspection exceeded its bounds");
+        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && depth == 0 => continue,
+            Err(error) => {
+                return Err(error).context("plan_drifted: cannot inspect supported Agent root");
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            let link =
+                fs::read_link(&path).context("plan_drifted: cannot read supported Agent link")?;
+            let lexical = if link.is_absolute() {
+                link.clone()
+            } else {
+                scan::physical_entry_path(&path)
+                    .parent()
+                    .unwrap()
+                    .join(&link)
+            };
+            let mut normalized = PathBuf::new();
+            for component in lexical.components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            let target = fs::canonicalize(&path)
+                .context("plan_drifted: cannot resolve supported Agent link")?;
+            let depends = sources.iter().any(|source| {
+                target.starts_with(source)
+                    || source.starts_with(&target)
+                    || normalized.starts_with(source)
+            });
+            if depends
+                && !covered.contains(&scan::physical_entry_path(&path))
+                && !covered.contains(&path)
+            {
+                bail!(
+                    "plan_drifted: supported Agent link {} depends on a moved package; rescan and prepare a new Plan",
+                    path.display()
+                );
+            }
+            if depth == 0 && !depends {
+                let identity = crate::source_policy::capture_identity(&target)
+                    .context("plan_drifted: cannot identify supported Agent root")?;
+                root_bindings.push((path.clone(), link, target.clone(), identity));
+                pending.push((target, 1));
+            }
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(&path)
+                .context("plan_drifted: cannot inspect supported Agent directory")?
+            {
+                pending.push((entry?.path(), depth + 1));
+                if visited + pending.len() > 100_000 {
+                    bail!("plan_drifted: supported Agent root inspection exceeded its bounds");
+                }
+            }
+        }
+    }
+    for (path, link, target, identity) in root_bindings {
+        if fs::read_link(&path).ok().as_ref() != Some(&link)
+            || fs::canonicalize(&path).ok().as_ref() != Some(&target)
+            || !crate::source_policy::identity_matches_exact(&target, &identity)
+        {
+            bail!("plan_drifted: supported Agent root changed during inspection");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn adoption_roots(scan: &ScanResult, state: &Path, anchors: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = approved_roots(scan);
     roots.extend_from_slice(anchors);

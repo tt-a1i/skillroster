@@ -486,9 +486,10 @@ skillroster init [--agent <id>] [--modified-choice retain-local|adopt-current]
 skillroster mcp
 skillroster scan [--summary] [--json]
 skillroster report [--summary | --full | --findings [--category <category>] [--severity <severity>] | --finding <id> [--full]] [--limit <n>] [--offset <n>] [--json]
-skillroster find [--hint <text>]... [--limit <n>] [--load] [--variant-skill-id <skill-id>] [--variant-placement-id <placement-id>] [--require-snapshot <scan-id>] [--json] -- <task>
+skillroster report --finding <id> --diff <left-placement-id> <right-placement-id> [--json]
+skillroster find [--project <directory>] [--require-project-digest <digest>] [--hint <text>]... [--limit <n>] [--load] [--variant-skill-id <skill-id>] [--variant-placement-id <placement-id>] [--require-snapshot <scan-id>] [--json] -- <task>
 skillroster plan --stdin [--json]
-skillroster plan --finding <finding-id> [--core-limit <n>] [--json]
+skillroster plan --finding <finding-id> [--core-limit <n> | --keep-placement <placement-id>] [--json]
 skillroster plan --adopt-shared [--core-limit <n>] [--json]
 skillroster plan --show <plan-id> [--json]
 skillroster apply <plan-id> [--json]
@@ -515,8 +516,18 @@ persisted Report.
 ### One-call entry paths
 
 `check` returns the existing compact Report: core metrics, up to three review
-Findings and typed next actions. It runs a complete read-only Scan only when no
-completed Snapshot exists, mutation/source-permission invalidation requires one,
+Findings and typed next actions. Check and MCP inspection also return
+`group_review` from the same Report's complete Finding set. It gives the
+total same-name and exact-duplicate group counts, up to three named groups,
+and a truncation flag. Each group carries the persisted Finding ID, Agents,
+actionability, and detail argv. When both kinds exist, the first two items
+cover one group of each kind and the third favors a same-name group. Same-name
+groups favor multiple Agents and known entrypoint differences. Exact duplicates
+favor available planning and fewer physical sources. Normalized name and stable
+identity break ties. A cached Report can add this field from its Snapshot and
+persisted Findings without reading Skill bodies or sampling sessions. Check
+runs a complete read-only Scan when no completed Snapshot exists, when mutation
+or source-permission invalidation requires a Scan,
 or the existing content/native configuration contract detects drift or legacy
 data. Otherwise it reuses the Snapshot and cached Report. Reuse compares a bounded filesystem metadata signature over known roots,
 directory entries, links and package files. Added, deleted or modified Skills
@@ -524,10 +535,68 @@ trigger Scan; this is a change detector, not a replacement for byte-level
 verification or a daemon. Incomplete or legacy signatures cannot authorize
 reuse. Explicit `scan` remains available. JSON keeps the versioned envelope with `command: check`,
 `scan_performed`, `snapshot_id`, `report_id`, `primary_metrics` and
-`exposed_metadata_footprint`. Independent Scan/Report behavior is unchanged.
-Snapshot/Report persistence changes only local observation state.
+`exposed_metadata_footprint`. Snapshot and Report persistence changes only local
+observation state.
 A pinned MCP `require_snapshot` read validates the existing Snapshot and disk
 signature without refreshing; mismatching IDs retain optimistic-lock errors.
+CLI `find --require-snapshot` enforces the same disk and policy checks.
+Freshness covers the consumed Codex config, Claude user and explicitly selected
+project settings, Hermes config, and local session-evidence exclusions.
+Above the 100,000-entry metadata budget, automatic and pinned reads return
+`filesystem_freshness_budget_exceeded` before starting a Scan. Explicit Scan
+and ordinary frozen CLI Find remain available for inventories above that bound.
+
+Check and Find share the state lock for cache hits. A missing Snapshot or
+Report that requires persistence is checked again under the exclusive lock.
+Unpinned MCP Find and CLI `find --refresh` refresh directory inventory without
+reading session files. The Snapshot and Find result record
+`session_sampling_deferred`. A directory refresh carries prior usage facts
+only for the same discovery scope, remaining Skill IDs and allowed Agents.
+Coverage describes sessions sampled by this Snapshot. Check, explicit Scan,
+new Report generation and Plan creation use the normal bounded session sample. A
+request bound to an earlier Finding or Snapshot keeps its original ID checks.
+Ordinary CLI Find continues to inspect the frozen Snapshot and verify loads.
+
+A task can opt into project-local routing with `find --project <directory>` or
+MCP `find_skill(project_root=...)`. The two supported directories are
+`.agents/skills` (Codex/shared convention) and `.claude/skills` (Claude Code)
+beneath that project. Each call combines those read-only observations with
+the selected user Snapshot. Switching or omitting the project leaves the
+persisted user Snapshot, search index, exposure counts and Reports intact.
+The overlay discovers ordinary package directories under those two roots and
+stops at a package's `SKILL.md`. Discovery allows up to five directory levels,
+1,024 directory entries, 64 packages, 4,096 package entries and 64 MiB of
+package reads across both roots. Package hashing retains its existing depth
+and byte limits. Linked directories and entrypoints cannot authorize reads.
+An incomplete overlay carries coverage details and blocks loading.
+Exact loads retain the 128 KiB entrypoint limit, package fingerprint
+verification and content ambiguity checks.
+Matches and variants identify their contributing placements in `provenance`
+with scope, Agent, root and path. The `user` scope denotes the persisted
+inventory, including explicitly configured roots. The `project` scope denotes a
+placement observed for this request. A successful load identifies the placement used.
+For a project-scoped variant selection, repeat the project, the user
+`snapshot_id` and the returned `project_overlay.digest`. The CLI flags are
+`--require-snapshot` and `--require-project-digest`. The corresponding MCP
+fields are `require_snapshot` and `require_project_digest`. Plain CLI Find
+uses the existing user Snapshot. Use `find --refresh --project .` to prepare
+or refresh that Snapshot on demand.
+
+Check compares the current full Snapshot with the preceding full observation
+of the same scope. Its `changes_since_previous` field summarizes added and
+removed Skills and placements, verified content changes, broken or escaping
+links introduced or resolved, and default placement exposure before and after.
+The `skills_updated` count groups updated placements by resulting Skill ID.
+The `fingerprints_changed` count measures those placements individually.
+Catalog-only Find refreshes cannot supply a baseline.
+A comparison has state `compared` and returns up to five example placements,
+including the Skill name and the Agents with default exposure. Baseline states
+are `first_snapshot`, `scope_changed` and `incomplete_coverage`. A cached Check
+describes the same pair of Snapshots.
+After a full Scan and Report cycle, the ordinary unpinned history retains two
+generations. Recovery, permissions and deferred session sampling can retain
+additional records.
+
 Project-local `.agents/skills` and `.claude/skills` under the current directory
 produce bounded explicit-selection hints when not already selected. Merely
 seeing these directories reads no contents, adds no roots and grants no
@@ -571,7 +640,8 @@ produce JSON-RPC errors; engine refusals remain typed CLI envelopes with
 Only two tools are exposed, both annotated read-only:
 
 - `find_skill`: verbatim `task`, optional `hints`, `load`, `limit` (1–100),
-  `variant_skill_id`, `variant_placement_id` and `require_snapshot`. Uses the
+  `variant_skill_id`, `variant_placement_id`, `require_snapshot`, `project_root`
+  and `require_project_digest`. Uses the
   Snapshot preparation path then normal Find without generating a Report,
   retaining all source, path, fingerprint, content, size and ambiguity gates.
   Selectors require `load`. When `require_snapshot` is supplied, Find runs
@@ -579,7 +649,8 @@ Only two tools are exposed, both annotated read-only:
   Snapshot return the CLI refusal without an automatic Scan. Unbound Find
   refreshes only when the Snapshot readiness contract requires it.
 - `inspect_skills`: empty arguments; Check's Inventory, measured metadata
-  bytes and Top Findings, without a governance Plan.
+  bytes, named groups in `group_review`, changes since the previous comparable
+  Snapshot in `changes_since_previous`, and Top Findings.
 
 Handshake/listing do not initialize inventory state. Arguments validate before
 scanning. Results carry the CLI envelope as text JSON and `structuredContent`.
@@ -596,6 +667,22 @@ decision and action chain without spending context on a large first page.
 Explicit `--limit` values always win on paged Finding lists and detail;
 `page` totals and continuation actions remain the authoritative path to
 omitted rows. Top-level `report --full` remains an unpaged exhaustive export.
+
+`report --finding ID --diff LEFT RIGHT` compares two explicitly chosen
+Placement IDs from the Finding. Both entrypoints must pass existing permission,
+path, package fingerprint, digest, UTF-8, and 128 KiB load checks before
+either appears in output. The optional `entrypoint_diff` JSON includes both
+Placement IDs and each side's Agent and full entrypoint path in request
+order. The numbered preview is bounded to three hunks, 40 changed lines,
+and 8 KiB. Identical entrypoints
+with different package fingerprints report a supporting-file difference.
+Ordinary summary and detail views carry metadata only.
+
+`plan --finding ID --keep-placement PLACEMENT_ID` previews a current exact
+duplicate group as a `finding_library_changes` request with
+`requested_state: managed`. Existing validation verifies every placement and
+keeps the chosen physical source at its current path. Apply and Undo use the
+same Plan, confirmation and Receipt flow.
 
 `find --require-snapshot <scan-id>` is an optimistic read boundary used by
 typed continuation actions. Find fails closed with `find_snapshot_changed`
@@ -1011,6 +1098,51 @@ The additive `overview` reports `inventory_empty`, `no_review_items`, or
 to known and explicit Skill roots. All informational Findings remain in full
 and paged views. Unknown usage never establishes that a Skill is unused.
 
+`check --json` and the empty-argument MCP `inspect_skills` return
+`co_exposed_routing_overlap`. The object contains `candidate_count`,
+`returned_count`, `truncated`, and `items`, including for an empty result.
+It uses the same candidate traversal and scoring version as the global
+semantic-overlap Findings. Each pair has different logical Skill IDs,
+normalized names, and content digests, with at least three shared routing
+terms and Jaccard of at least 0.45. Shared routing terms include terms from
+normalized entrypoint text. The separate declared trigger list comes from
+frontmatter.
+
+Both Skills must have locally listed Placements on at least one common
+Agent. A qualifying Placement has default exposure, a verified entrypoint
+digest and the scoring Skill's logical ID and nonempty content identity
+digest. Claude Code requires a final `on` or `name-only` record consistent
+with the Placement's content and frozen local overrides. Codex and Hermes
+require a native `on` record. The other five Agents use directory
+discovery. Source-only Placements and missing or unknown native policy
+provide no qualifying evidence. Runtime matching remains unobserved.
+
+Each unordered pair counts once. Keep at most three, ordered by common
+Agent count and unrounded Jaccard descending, then by the canonical left
+and right Skill IDs ascending. Return sorted Agent IDs and the existing
+bounded Jaccard basis with at most 20 shared terms of at most 64 characters.
+The global Top 25 and Finding semantics remain in effect. The routing
+overlap view is read-only inspection evidence and grants no Plan authority.
+
+For each side, count qualifying Placements on common Agents once and sum
+their frozen frontmatter bytes. No frontmatter counts as known zero.
+Unclosed frontmatter and missing measurements count as unknown. Claude
+Code `name-only` bytes still measure the disk. Usage comes from observed
+positive `matched`, `loaded`, `applied`, and `outcome` stages for the same
+logical Skill on common Agents. Group by Agent and deduplicate in stage
+order. Usage describes the Skill across copies and cannot establish non-use.
+The Snapshot's sampling boundaries still apply.
+
+Each item binds a `detail_argv` to its persisted Report and rank.
+`report --routing-overlap REPORT_ID RANK --json` returns the Report and
+Snapshot IDs and the pair, adding per-side description, declared triggers,
+and `exposure_by_agent` records with `agent` and the observed `basis`
+values (`on`, `name-only`, or `directory_discovery`). Descriptions are
+limited to 512 characters and triggers to ten entries of 160 characters
+each, with truncation marked. Legacy Reports can backfill the ranking
+from the same current-format Snapshot under an exclusive lock and retain
+their Report and Finding IDs. Subsequent reads reuse the stored ranking.
+
 `report --finding ID --json` returns compact paged Evidence items by default.
 Each item contains the Evidence ID, subject, path, quality, and decision facts;
 it does not repeat complete affected-ID, placement, and Evidence collections.
@@ -1079,6 +1211,23 @@ SkillRoster uses one SQLite database at `~/.skillroster/skillroster.db`, includi
   retained separately with `derivation=legacy_scan_aggregate` and must not be
   combined with source-month observations.
 - Plans and Receipts remain until explicitly purged.
+- SQLite stores a single copy of each distinct normalized Skill body. Snapshots
+  retain their own metadata and content references. FTS updates a Skill only
+  when its indexed text changes and retires identities absent from the two
+  latest completed Snapshots.
+- After a successful Scan, SkillRoster retains the two latest completed
+  Snapshots, the two latest completed Snapshots with session sampling, and the
+  two most recently reported Snapshots. These sets may overlap. Catalog refreshes
+  preserve the sampled pair for comparison. The Report pair preserves historical Finding comparisons across
+  intervening Scans. Each retained Snapshot keeps its two most recent Reports.
+  Plans, mutation invalidations, and durable source-root permissions preserve
+  the Snapshots they reference. Plans and source-root permissions also preserve
+  their referenced Reports. Raw usage observations and source baselines may
+  keep a Scan ID after its Snapshot payload is retired.
+- Each distinct inferred Exposed observation has one retained Evidence and
+  usage-event pair. Reports reconstruct its Snapshot-scoped Evidence from
+  the retained observation. Deferred session sampling carries forward the
+  original retention time for observations with no event timestamp.
 - Overflow source-confirmation details are versioned local artifacts retained until explicitly purged or local state is deleted.
 - `status` exposes storage location, retention state, and retained source-confirmation artifact counts and bytes.
 - Home is a bounded projection of the same current-state and continuation

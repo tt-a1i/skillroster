@@ -371,8 +371,16 @@ fn exact_placement_selection_is_bound_to_top_group_identity_and_snapshot_bytes()
             .unwrap();
         assert!(!replay.status.success());
         let replayed: Value = serde_json::from_slice(&replay.stdout).unwrap();
-        assert_eq!(replayed["error"]["details"]["reason"], reason, "{replayed}");
+        assert_eq!(
+            replayed["error"]["code"],
+            "content_identity_rescan_required"
+        );
+        assert_eq!(
+            replayed["error"]["details"]["reason"],
+            "filesystem_snapshot_changed"
+        );
         assert!(!replayed.to_string().contains("PRIVATE_INSTRUCTIONS"));
+        // An unpinned exact load still identifies the particular changed bytes.
         fixture.blocked(
             &[
                 "find",
@@ -380,8 +388,6 @@ fn exact_placement_selection_is_bound_to_top_group_identity_and_snapshot_bytes()
                 "--load",
                 "--variant-placement-id",
                 placement_id,
-                "--require-snapshot",
-                snapshot,
             ],
             reason,
         );

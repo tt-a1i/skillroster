@@ -110,7 +110,25 @@ Show Agent coverage as it progresses, then independent Skill count, placement co
 configuration- or filesystem-drifted Snapshots trigger one read-only Scan and the compact
 Report; current Snapshots are reused. Show `scanned now` or `reused`, core
 metrics, up to three review Findings and the same Report next steps. JSON adds
-`scan_performed` and retains Snapshot/Report IDs.
+`scan_performed` and retains Snapshot/Report IDs. On the first screen, changed
+counts and a few names show additions, removals, content and link changes,
+and default exposure before and after. A first or incomparable observation
+shows its baseline status. Cached output continues to describe the same pair.
+The CLI JSON and MCP `inspect_skills` expose `changes_since_previous` and
+`group_review`. After the change summary, Check names up to three same-name
+or exact-duplicate groups with their Agents, variant or physical-source count,
+and difference scope or planning status. The first Next command opens the
+first named Finding.
+Within a Skill group, separate Agents with commas and fields with middle
+dots. At a narrow width, indent the continuation and preserve the comma when
+wrapping the Agent list.
+
+After Skill groups, show one routing overlap pair and its
+`skillroster report --routing-overlap REPORT_ID 1` command. Omit both lines
+when the list is empty. At 80 columns, a default invocation takes two lines.
+Shorten long names by display width and show the first common Agent plus the
+number of additional Agents. Keep the original Skill group Next command.
+JSON and MCP return up to three ranked pairs in `co_exposed_routing_overlap`.
 Finding rows retain `blocked` or `plan available` even when a narrow terminal
 shortens their titles. A leading external-link Finding asks for exact-path
 review before read permission; it never suggests an automatic fix.
@@ -176,6 +194,27 @@ per-Agent selection preview and the semantic `finding_roster_changes` shape;
 complete placement and Roster changes remain CLI-owned. An escaping-link Finding returns observed targets and a required
 trust decision instead of a Plan suggestion.
 
+`report --routing-overlap REPORT_ID RANK [--json]` opens the ranked pair
+in the specified Report. Show both names, descriptions and declared
+triggers, bytes and unknown counts, local listing basis by common Agent,
+observed usage stages, Jaccard score, and shared routing terms. Label Claude
+Code's `name-only` as name listing. Show “No observed signals” for an empty
+usage list. Usage observations belong to the logical Skill across copies.
+The command reads frozen Report and Snapshot facts. A missing Report or rank
+returns an error.
+
+Same-name detail shows each variant's Agents, entrypoint paths, and Placement
+IDs. Two comparable variants with different entrypoints offer a copyable
+`report --finding ID --diff LEFT RIGHT` command. Larger groups list IDs for
+explicit selection. Diff output always shows the left removal and right
+addition endpoints in the requested order, with Agent or Source only, path
+ending in `SKILL.md`, and a Placement ID shortened to at least 12 digest
+characters. JSON keeps the complete paths and IDs. The body shows bounded,
+numbered changes, supporting package differences, or identical content. A
+failed check on either side returns an error before showing content.
+Exact-duplicate detail lists eligible originals in path order and offers
+`plan --finding ID --keep-placement PLACEMENT_ID` for each displayed source.
+
 Human Finding output shows the issue, severity, affected counts, affected
 Agents, actionability, reversibility, bounded paths, and any required trust
 decision. It must not render a Finding as an empty aggregate report. Finding
@@ -187,6 +226,14 @@ stable IDs, impact counts, and next offset. Every line remains bounded at 60,
 80, and 120 columns.
 
 ### `find`
+
+Use `find --project .` to include the current project's `.agents/skills` and
+`.claude/skills` for this call. Pass `project_root` per MCP request. Omitting
+the option searches the user Snapshot. Each match identifies its contributing
+user or project placements. For a same-name conflict, inspect the variants and
+replay the chosen read action. It carries the project directory, project digest
+and user Snapshot ID so another project or changed bytes cannot silently take
+its place.
 
 Show ranked matches with Skill name, current Roster state, source, concise match
 reasons, and same-name variant count. Preserve the original task separately
@@ -217,6 +264,10 @@ reuse the existing request validation and never Apply. Check presents these
 entrances; JSON summaries carry the canonical `planning.request_template`.
 Plan help and unknown-field errors name `finding_roster_changes`,
 `finding_library_changes` and `adopt_shared_skills` alongside the raw fields.
+
+An exact-duplicate Plan from `--keep-placement` shows the retained path,
+the number of paths replaced with links, affected Agents, physical-source and
+default-exposure counts before and after, and the immutable Plan ID.
 
 The first Report view exposes `plan_available` when a Plan is available and a
 separate `shared_adoption` request template for the explicit adoption choice.

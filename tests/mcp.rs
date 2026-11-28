@@ -206,6 +206,16 @@ fn invalid_arguments_and_write_tools_are_refused_without_local_state() {
             json!({"task":"review", "variant_skill_id":"arbitrary"}),
         ),
         ("find_skill", json!({"task":"review", "unexpected":true})),
+        ("find_skill", json!({"task":"review", "project_root":12})),
+        ("find_skill", json!({"task":"review", "project_root":""})),
+        (
+            "find_skill",
+            json!({"task":"review", "require_project_digest":"bad"}),
+        ),
+        (
+            "find_skill",
+            json!({"task":"review", "project_root":".", "require_project_digest":"bad"}),
+        ),
         ("find_skill", json!({"task":""})),
         ("inspect_skills", json!({"apply":true})),
     ]
@@ -436,4 +446,391 @@ fn weak_find_load_retains_bounded_candidates_in_mcp_error_details() {
     );
     assert!(envelope["error"]["details"]["retrieval"]["loaded_skill"].is_null());
     assert!(!result.to_string().contains("PRIVATE_GENERIC_INSTRUCTIONS"));
+}
+
+fn workspace_skill(temp: &TempDir, root: &str, name: &str, extra: &str, body: &str) -> String {
+    let dir = temp.path().join(root).join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let bytes = format!("---\nname: {name}\ndescription: {name} workflow\n{extra}---\n{body}\n");
+    fs::write(dir.join("SKILL.md"), &bytes).unwrap();
+    bytes
+}
+
+fn workspace_cli(temp: &TempDir, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_skillroster"))
+        .current_dir(temp.path())
+        .arg("--home")
+        .arg(temp.path().join("home"))
+        .arg("--state-dir")
+        .arg(temp.path().join("state"))
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "{} / {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn replay_find(argv: &[Value]) -> Value {
+    let output = Command::new(argv[0].as_str().unwrap())
+        .args(argv[1..].iter().map(|v| v.as_str().unwrap()))
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn alternating_project_and_user_finds_share_one_user_snapshot_across_cli_and_stdio() {
+    let temp = fixture();
+    let a = workspace_skill(
+        &temp,
+        "repo A/.agents/skills",
+        "quartz",
+        "",
+        "Project A instructions",
+    );
+    let b = workspace_skill(
+        &temp,
+        "repo B/.claude/skills",
+        "quartz",
+        "",
+        "Project B instructions",
+    );
+    let user = fs::read_to_string(temp.path().join("home/.codex/skills/review/SKILL.md")).unwrap();
+    let snapshot = workspace_cli(&temp, &["scan"])["result"]["snapshot_id"].clone();
+    let db = rusqlite::Connection::open(temp.path().join("state/skillroster.db")).unwrap();
+    let saved = || {
+        db.query_row("SELECT payload_json FROM scan_payloads", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let original = saved();
+    let mut requests = handshake();
+    requests.push(request(2, "tools/list", json!({})));
+    for (i, (repo, name, body, scope, agent)) in [
+        (Some("repo A"), "quartz", &a, "project", "codex"),
+        (Some("repo B"), "quartz", &b, "project", "claude-code"),
+        (None, "review", &user, "user", "codex"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut args = vec!["find", "--load"];
+        let mut input = json!({"task":name, "load":true});
+        if let Some(repo) = repo {
+            args.extend(["--project", repo]);
+            input["project_root"] = json!(temp.path().join(repo));
+        }
+        args.extend(["--", name]);
+        let cli = workspace_cli(&temp, &args);
+        let result = &cli["result"];
+        assert_eq!(result["scan_performed"], false, "{cli}");
+        assert_eq!(result["snapshot_id"], snapshot);
+        assert_eq!(result["loaded_skill"]["content"]["text"], body.as_str());
+        let attribution = &result["matches"][0]["provenance"];
+        assert_eq!(attribution[0]["scope"], *scope, "{attribution}");
+        assert_eq!(attribution[0]["agent"], *agent);
+        let source = &result["loaded_skill"]["provenance"];
+        assert_eq!(source, &attribution[0]);
+        assert_eq!(source["path"], result["loaded_skill"]["content"]["path"]);
+        let root = std::path::Path::new(source["root"].as_str().unwrap());
+        assert!(
+            root.canonicalize().unwrap().starts_with(
+                temp.path()
+                    .join(repo.unwrap_or("home"))
+                    .canonicalize()
+                    .unwrap()
+            )
+        );
+        if repo.is_some() {
+            // The agent can keep the original Chinese request and supply the known capability name.
+            input["task"] = json!("请运行石英分析流程");
+            input["hints"] = json!([name]);
+        }
+        requests.push(call(i as u64 + 3, "find_skill", input));
+    }
+    let responses = exchange(&temp, requests);
+    assert!(
+        responses[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("project_root")
+    );
+    assert_eq!(
+        responses[1]["result"]["tools"][0]["inputSchema"]["properties"]["project_root"]["type"],
+        "string"
+    );
+    for (response, expected) in responses[2..].iter().zip([&a, &b, &user]) {
+        let result = &response["result"]["structuredContent"]["result"];
+        assert_eq!(
+            result["loaded_skill"]["content"]["text"],
+            expected.as_str(),
+            "{response}"
+        );
+        assert_eq!(result["scan_performed"], false);
+        assert_eq!(result["snapshot_id"], snapshot);
+        assert_eq!(
+            result["loaded_skill"]["verification"]["entrypoint_digest_matches_snapshot"],
+            true
+        );
+    }
+    let absent = workspace_cli(&temp, &["find", "--", "quartz"]);
+    assert_eq!(absent["result"]["matches"], json!([]));
+    assert_eq!(saved(), original);
+    for (table, count) in [
+        ("scans", 1),
+        ("skills_fts", 1),
+        ("reports", 0),
+        ("plans", 0),
+        ("receipts", 0),
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            count,
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn project_and_user_name_collisions_require_a_verified_choice_and_replay_in_scope() {
+    let temp = fixture();
+    let repo = temp.path().join("repo");
+    let project = workspace_skill(
+        &temp,
+        "repo/.claude/skills",
+        "review",
+        "",
+        "PROJECT_INSTRUCTIONS",
+    );
+    let snapshot = workspace_cli(&temp, &["scan"])["result"]["snapshot_id"].clone();
+    let blocked = workspace_cli(&temp, &["find", "--project", "repo", "--load", "review"]);
+    assert_eq!(
+        blocked["error"]["details"]["reason"], "same_name_variants_ambiguous",
+        "{blocked}"
+    );
+    assert!(!blocked.to_string().contains("PROJECT_INSTRUCTIONS"));
+    let found = workspace_cli(&temp, &["find", "--project", "repo", "review"]);
+    let variants = found["result"]["matches"][0]["variants"]
+        .as_array()
+        .unwrap();
+    assert_eq!(variants.len(), 2);
+    let variant = variants
+        .iter()
+        .find(|v| v["provenance"][0]["scope"] == "project")
+        .unwrap();
+    let id = &variant["skill_id"];
+    let scoped_args = json!({"task":"review", "project_root":repo, "require_snapshot":snapshot,
+        "load":true, "variant_skill_id":id, "require_project_digest":found["result"]["project_overlay"]["digest"]});
+    let load = |args| {
+        exchange(
+            &temp,
+            [handshake(), vec![call(2, "find_skill", args)]].concat(),
+        )[1]["result"]["structuredContent"]
+            .clone()
+    };
+    for guard in ["require_snapshot", "require_project_digest"] {
+        let mut missing_guard = scoped_args.clone();
+        missing_guard.as_object_mut().unwrap().remove(guard);
+        let refused = load(missing_guard);
+        assert_eq!(refused["ok"], false, "{guard}: {refused}");
+        assert!(refused["result"].is_null());
+    }
+    let loaded = load(scoped_args.clone());
+    assert_eq!(
+        loaded["result"]["loaded_skill"]["content"]["text"], project,
+        "{loaded}"
+    );
+    assert_eq!(
+        loaded["result"]["loaded_skill"]["governance"]["governable"],
+        false
+    );
+    let action = found["suggested_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["argv"].as_array().unwrap())
+        .find(|argv| {
+            argv.windows(2)
+                .any(|p| p[0] == "--variant-skill-id" && p[1] == *id)
+        })
+        .unwrap();
+    let replayed = replay_find(action);
+    assert_eq!(
+        replayed["result"]["loaded_skill"]["content"]["text"], project,
+        "{replayed}"
+    );
+    workspace_skill(
+        &temp,
+        "repo/.claude/skills",
+        "review",
+        "",
+        "CHANGED_PRIVATE_INSTRUCTIONS",
+    );
+    let drift = load(scoped_args);
+    assert_eq!(drift["ok"], false, "{drift}");
+    assert!(!drift.to_string().contains("CHANGED_PRIVATE_INSTRUCTIONS"));
+}
+
+#[test]
+fn declared_identity_across_scopes_preserves_both_content_choices() {
+    let temp = fixture();
+    let declaration = "source: github:example/maps\nversion: v1\n";
+    for (root, body) in [
+        ("home/.codex/skills", "user recipe"),
+        ("repo/.agents/skills", "project recipe"),
+    ] {
+        workspace_skill(&temp, root, "cartography", declaration, body);
+    }
+    workspace_cli(&temp, &["scan"]);
+    let blocked = workspace_cli(
+        &temp,
+        &["find", "--project", "repo", "--load", "cartography"],
+    );
+    assert_eq!(
+        blocked["error"]["code"], "declared_identity_content_ambiguous",
+        "{blocked}"
+    );
+    let found = workspace_cli(&temp, &["find", "--project", "repo", "cartography"]);
+    assert_eq!(
+        found["result"]["matches"][0]["content_choice"]["content_group_count"], 2,
+        "{found}"
+    );
+    let mut exact_bodies = Vec::new();
+    for argv in found["suggested_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["argv"].as_array().unwrap())
+        .filter(|args| args.contains(&json!("--variant-placement-id")))
+    {
+        let replay = replay_find(argv);
+        assert_eq!(replay["ok"], true, "{replay}");
+        exact_bodies.push(
+            replay["result"]["loaded_skill"]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    exact_bodies.sort();
+    assert_eq!(exact_bodies, ["project recipe", "user recipe"]);
+
+    // One declared identity can contain different named capabilities.
+    let entrypoint = temp.path().join("repo/.agents/skills/cartography/SKILL.md");
+    let content = fs::read_to_string(&entrypoint)
+        .unwrap()
+        .replace("cartography", "navigation");
+    fs::write(&entrypoint, content).unwrap();
+    let found = workspace_cli(&temp, &["find", "--project", "repo", "navigation"]);
+    let matched = &found["result"]["matches"][0];
+    assert_eq!(matched["name"], "navigation");
+    let sources = matched["provenance"].as_array().unwrap();
+    assert_eq!(sources.len(), 1, "{matched}");
+    assert_eq!(sources[0]["scope"], "project");
+}
+
+#[test]
+fn project_load_honors_the_existing_entrypoint_transport_bound() {
+    let temp = fixture();
+    workspace_cli(&temp, &["scan"]);
+    workspace_skill(
+        &temp,
+        "repo/.agents/skills",
+        "atlas",
+        "",
+        &"x".repeat(140_000),
+    );
+    let blocked = workspace_cli(&temp, &["find", "--project", "repo", "--load", "atlas"]);
+    assert_eq!(blocked["ok"], false);
+    assert!(blocked["result"].is_null());
+    assert_eq!(
+        blocked["error"]["details"]["reason"], "entrypoint_exceeds_content_limit",
+        "{blocked}"
+    );
+    assert!(!blocked.to_string().contains(&"x".repeat(500)));
+
+    // An uninspectable package could conflict with an otherwise loadable user Skill.
+    let entry = temp.path().join("repo/.agents/skills/atlas/SKILL.md");
+    fs::File::create(entry)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    let partial = workspace_cli(&temp, &["find", "--project", "repo", "--load", "review"]);
+    assert_eq!(
+        partial["error"]["code"], "find_project_overlay_incomplete",
+        "{partial}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_discovery_and_load_refuse_linked_roots_packages_and_entrypoints_outside_the_project() {
+    use std::os::unix::fs::symlink;
+    let temp = fixture();
+    workspace_cli(&temp, &["scan"]);
+    workspace_skill(
+        &temp,
+        "external/.agents/skills",
+        "review",
+        "",
+        "PRIVATE_EXTERNAL_TEXT",
+    );
+    let outside = temp.path().join("external/.agents");
+    for (repo, link, target) in [
+        ("ancestor", ".agents", outside.clone()),
+        ("root", ".agents/skills", outside.join("skills")),
+        (
+            "package",
+            ".agents/skills/review",
+            outside.join("skills/review"),
+        ),
+        (
+            "entry",
+            ".agents/skills/review/SKILL.md",
+            outside.join("skills/review/SKILL.md"),
+        ),
+    ] {
+        let link = temp.path().join(repo).join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&target, &link).unwrap();
+        let result = workspace_cli(&temp, &["find", "--project", repo, "--load", "review"]);
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(!result.to_string().contains("PRIVATE_EXTERNAL_TEXT"));
+    }
+}
+
+#[test]
+fn identical_project_and_user_packages_share_an_identity_and_keep_both_sources() {
+    let temp = fixture();
+    let original = temp.path().join("home/.codex/skills/review/SKILL.md");
+    let copy = temp.path().join("repo/.agents/skills/review");
+    fs::create_dir_all(&copy).unwrap();
+    fs::copy(&original, copy.join("SKILL.md")).unwrap();
+    workspace_cli(&temp, &["scan"]);
+    let user = workspace_cli(&temp, &["find", "review"]);
+    let combined = workspace_cli(&temp, &["find", "--project", "repo", "--load", "review"]);
+    assert_eq!(combined["ok"], true, "{combined}");
+    let found = &combined["result"]["matches"][0];
+    assert_eq!(found["skill_id"], user["result"]["matches"][0]["skill_id"]);
+    assert_eq!(found["variant_count"], 1);
+    let mut scopes = found["provenance"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["scope"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    scopes.sort();
+    assert_eq!(scopes, ["project", "user"]);
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::{
     AgentId, AgentRecord, EvidenceId, EvidenceRecord, FindingId, FindingRecord, PlanId, PlanRecord,
@@ -12,7 +13,12 @@ use crate::model::{
 use crate::source_policy::{RootIdentity, SourcePermissionId, SourceRootPermission};
 use crate::state_security;
 
-const SCHEMA_VERSION: i64 = 12;
+mod inference;
+mod retention;
+
+pub(crate) use inference::is_inferred_exposure;
+
+const SCHEMA_VERSION: i64 = 13;
 const REPORT_EXISTS_FOR_SCAN_SQL: &str = "SELECT EXISTS(
         SELECT 1 FROM reports r
         JOIN scan_payloads p ON p.scan_id = r.scan_id
@@ -165,6 +171,7 @@ const MIGRATIONS: [(i64, Migration); SCHEMA_VERSION as usize] = [
     (10, migration_v10),
     (11, migration_v11),
     (12, migration_v12),
+    (13, migration_v13),
 ];
 
 fn validate_migrations(migrations: &[(i64, Migration)], schema_version: i64) -> StorageResult<()> {
@@ -226,7 +233,17 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) fn register_unmapped_fts_rows(&self) -> StorageResult<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO skill_search_keys (skill_id, fts_rowid)
+             SELECT skill_id, rowid FROM skills_fts",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn commit_scan_snapshot(&self) -> StorageResult<()> {
+        retention::retire_history(&self.connection)?;
         self.connection.execute_batch("RELEASE skillroster_scan")?;
         Ok(())
     }
@@ -498,25 +515,114 @@ impl StateStore {
 
     /// Persists normalized scan facts only; raw session text is never stored.
     pub fn save_scan_payload<T: Serialize>(&self, id: &ScanId, payload: &T) -> StorageResult<()> {
+        let mut payload = serde_json::to_value(payload)?;
+        intern_skill_bodies(&self.connection, &mut payload)?;
+        let original_usage_time = if payload["session_sampling_deferred"] == true {
+            self.connection
+                .query_row(
+                    "SELECT COALESCE(p.usage_observed_at, p.updated_at)
+                 FROM scan_payloads p JOIN scans s ON s.id = p.scan_id
+                 WHERE s.status = 'completed' AND p.scan_id != ?1
+                 ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 1",
+                    [id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         self.connection.execute(
-            "INSERT INTO scan_payloads (scan_id, payload_json, updated_at)
-             VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
+            "INSERT INTO scan_payloads
+                (scan_id, payload_json, updated_at, compact_bodies, usage_observed_at)
+             VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER), 1, ?3)
              ON CONFLICT(scan_id) DO UPDATE SET payload_json = excluded.payload_json,
+                 compact_bodies = 1, usage_observed_at = excluded.usage_observed_at,
                  updated_at = MAX(scan_payloads.updated_at + 1, excluded.updated_at)",
-            params![id.as_str(), json(payload)?],
+            params![id.as_str(), json(&payload)?, original_usage_time],
         )?;
         Ok(())
+    }
+
+    fn decode_scan<T: DeserializeOwned>(&self, payload: &str, compact: bool) -> StorageResult<T> {
+        if !compact {
+            return from_json(payload);
+        }
+        let mut payload = from_json(payload)?;
+        let digests = skill_body_values(&mut payload)
+            .filter_map(|text| {
+                text.as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>();
+        if !digests.is_empty() {
+            let mut bodies = self.connection.prepare_cached(
+                "SELECT digest, normalized_text FROM skill_bodies
+                 WHERE digest IN (SELECT value FROM json_each(?1))",
+            )?;
+            let bodies = bodies
+                .query_map([json(&digests)?], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+            for text in skill_body_values(&mut payload) {
+                if let Some(digest) = text.as_str().filter(|digest| !digest.is_empty()) {
+                    let body = bodies.get(digest).ok_or_else(|| {
+                        StorageError::InvalidData(format!(
+                            "Snapshot is missing Skill body {digest}"
+                        ))
+                    })?;
+                    *text = serde_json::Value::String(body.clone());
+                }
+            }
+        }
+        Ok(serde_json::from_value(payload)?)
     }
 
     pub fn latest_scan_payload<T: DeserializeOwned>(&self) -> StorageResult<Option<(ScanId, T)>> {
         let stored = self
             .connection
             .query_row(
-                "SELECT p.scan_id, p.payload_json FROM scan_payloads p
+                "SELECT p.scan_id, p.payload_json, p.compact_bodies FROM scan_payloads p
                  JOIN scans s ON s.id = p.scan_id
                  WHERE s.status = 'completed'
                  ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 1",
                 [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        stored
+            .map(|(id, payload, compact)| {
+                Ok((
+                    ScanId::parse(id).map_err(invalid_id)?,
+                    self.decode_scan(&payload, compact)?,
+                ))
+            })
+            .transpose()
+    }
+
+    /// Inventory comparison never reads Skill bodies, which may be interned.
+    pub(crate) fn previous_full_scan_inventory(
+        &self,
+        current: &ScanId,
+    ) -> StorageResult<Option<(ScanId, crate::scan::ScanResult)>> {
+        let stored = self
+            .connection
+            .query_row(
+                "SELECT p.scan_id, p.payload_json FROM scan_payloads p
+                 JOIN scans s ON s.id = p.scan_id JOIN scans current ON current.id = ?1
+                 WHERE s.status = 'completed'
+                   AND (s.completed_at, s.started_at, s.rowid) <
+                       (current.completed_at, current.started_at, current.rowid)
+                   AND json_extract(p.payload_json, '$.session_sampling_deferred') IS NOT 1
+                 ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 1",
+                [current.as_str()],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?;
@@ -556,15 +662,36 @@ impl StateStore {
     }
 
     pub fn scan_payload<T: DeserializeOwned>(&self, id: &ScanId) -> StorageResult<Option<T>> {
-        self.connection
-            .query_row(
-                "SELECT payload_json FROM scan_payloads WHERE scan_id = ?1",
-                [id.as_str()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|payload| from_json(&payload))
+        self.scan_payload_row(id)?
+            .map(|(payload, compact)| self.decode_scan(&payload, compact))
             .transpose()
+    }
+
+    pub(crate) fn scan_metadata(
+        &self,
+        id: &ScanId,
+    ) -> StorageResult<Option<crate::scan::ScanResult>> {
+        let Some((payload, _)) = self.scan_payload_row(id)? else {
+            return Ok(None);
+        };
+        let mut metadata = from_json(&payload)?;
+        // Compact payloads store body references here. Neither references nor
+        // inline legacy bodies belong in a metadata-only projection.
+        for body in skill_body_values(&mut metadata) {
+            *body = serde_json::Value::String(String::new());
+        }
+        Ok(Some(serde_json::from_value(metadata)?))
+    }
+
+    fn scan_payload_row(&self, id: &ScanId) -> StorageResult<Option<(String, bool)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT payload_json, compact_bodies FROM scan_payloads WHERE scan_id = ?1",
+                [id.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub fn latest_report(&self) -> StorageResult<Option<ReportRecord>> {
@@ -589,10 +716,10 @@ impl StateStore {
         stored
             .map(|(id, scan_id, created_at, summary)| {
                 Ok(ReportRecord {
-                    id: ReportId::parse(id).map_err(invalid_id)?,
+                    id: ReportId::parse(id.as_str()).map_err(invalid_id)?,
                     scan_id: ScanId::parse(scan_id).map_err(invalid_id)?,
                     created_at,
-                    summary: from_json(&summary)?,
+                    summary: self.decode_report(&id, &summary)?,
                 })
             })
             .transpose()
@@ -873,6 +1000,26 @@ impl StateStore {
         Ok(())
     }
 
+    pub(crate) fn usage_event_exists(&self, event: &UsageEvent) -> StorageResult<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM usage_events
+                WHERE skill_id = ?1 AND agent_id = ?2 AND stage = ?3 AND quality = ?4
+                  AND source_path_digest = ?5 AND observed_event_count = ?6 AND occurred_at IS ?7
+             )",
+            params![
+                event.skill_id.as_str(),
+                event.agent_id.as_str(),
+                enum_text(&event.stage)?,
+                enum_text(&event.quality)?,
+                event.source_path_digest,
+                event.observed_event_count,
+                event.occurred_at,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn save_usage_event(&self, event: &UsageEvent) -> StorageResult<()> {
         let stage = enum_text(&event.stage)?;
         let quality = enum_text(&event.quality)?;
@@ -919,7 +1066,9 @@ impl StateStore {
             params![evidence_id.as_str(), scan_id.as_str()],
             |row| row.get(0),
         )?;
-        Ok(count == 1)
+        Ok(count == 1
+            || !inference::inferred_exposure(&self.connection, Some(scan_id), Some(evidence_id))?
+                .is_empty())
     }
 
     pub fn get_evidence(&self, id: &EvidenceId) -> StorageResult<Option<EvidenceRecord>> {
@@ -945,6 +1094,9 @@ impl StateStore {
                 },
             )
             .optional()?;
+        if stored.is_none() {
+            return Ok(inference::inferred_exposure(&self.connection, None, Some(id))?.pop());
+        }
         stored
             .map(
                 |(
@@ -1068,6 +1220,37 @@ impl StateStore {
             .transpose()
     }
 
+    pub(crate) fn latest_sampling_deferred(&self) -> StorageResult<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT COALESCE(json_extract(p.payload_json, '$.session_sampling_deferred'), 0)
+             FROM scans s JOIN scan_payloads p ON s.id = p.scan_id WHERE s.status = 'completed'
+             ORDER BY s.completed_at DESC, s.started_at DESC, s.rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn roster_states(
+        &self,
+    ) -> StorageResult<std::collections::BTreeMap<String, Vec<crate::model::RosterState>>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT skill_id, state FROM roster_entries ORDER BY skill_id, agent_id")?;
+        let mut rows = statement.query([])?;
+        let mut states = std::collections::BTreeMap::<String, Vec<_>>::new();
+        while let Some(row) = rows.next()? {
+            states
+                .entry(row.get(0)?)
+                .or_default()
+                .push(enum_from_text(&row.get::<_, String>(1)?)?);
+        }
+        Ok(states)
+    }
+
     pub fn roster_states_for_skill(
         &self,
         skill_id: &SkillId,
@@ -1100,14 +1283,47 @@ impl StateStore {
         triggers: &str,
         body: &str,
     ) -> StorageResult<()> {
+        let mut digest = Sha256::new();
+        for text in [name, description, triggers, body] {
+            digest.update(text.len().to_le_bytes());
+            digest.update(text);
+        }
+        let digest = digest.finalize();
+        let old = self
+            .connection
+            .query_row(
+                "SELECT fts_rowid, digest FROM skill_search_keys WHERE skill_id = ?1",
+                [skill_id.as_str()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()?;
+        if old
+            .as_ref()
+            .and_then(|(_, old_digest)| old_digest.as_deref())
+            == Some(digest.as_slice())
+        {
+            return Ok(());
+        }
+        let fts_rowid = if let Some((rowid, _)) = old {
+            self.connection.execute(
+                "UPDATE skills_fts SET name = ?1, description = ?2, triggers = ?3, body = ?4
+                 WHERE rowid = ?5
+                   AND (name IS NOT ?1 OR description IS NOT ?2 OR triggers IS NOT ?3 OR body IS NOT ?4)",
+                params![name, description, triggers, body, rowid],
+            )?;
+            rowid
+        } else {
+            self.connection.execute(
+                "INSERT INTO skills_fts (skill_id, name, description, triggers, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![skill_id.as_str(), name, description, triggers, body],
+            )?;
+            self.connection.last_insert_rowid()
+        };
         self.connection.execute(
-            "DELETE FROM skills_fts WHERE skill_id = ?1",
-            [skill_id.as_str()],
-        )?;
-        self.connection.execute(
-            "INSERT INTO skills_fts (skill_id, name, description, triggers, body)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![skill_id.as_str(), name, description, triggers, body],
+            "INSERT INTO skill_search_keys (skill_id, fts_rowid, digest) VALUES (?1, ?2, ?3)
+             ON CONFLICT(skill_id) DO UPDATE SET digest = excluded.digest",
+            params![skill_id.as_str(), fts_rowid, digest.as_slice()],
         )?;
         Ok(())
     }
@@ -1205,7 +1421,7 @@ impl StateStore {
                 report.id.as_str(),
                 report.scan_id.as_str(),
                 report.created_at,
-                json(&report.summary)?,
+                json(&compact_report(&report.summary, findings))?,
             ],
         )?;
         if inserted != 1 {
@@ -1217,7 +1433,34 @@ impl StateStore {
         for finding in findings {
             save_finding(&transaction, finding)?;
         }
+        retention::retire_history(&transaction)?;
         transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_report_group_review(
+        &self,
+        id: &ReportId,
+        group_review: &serde_json::Value,
+    ) -> StorageResult<()> {
+        self.connection.execute(
+            "UPDATE reports SET summary_json = json_set(summary_json, '$.group_review', json(?2))
+             WHERE id = ?1",
+            params![id.as_str(), json(group_review)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn save_report_routing_overlap(
+        &self,
+        id: &ReportId,
+        routing_overlap: &serde_json::Value,
+    ) -> StorageResult<()> {
+        self.connection.execute(
+            "UPDATE reports SET summary_json = json_set(summary_json, '$.co_exposed_routing_overlap', json(?2))
+             WHERE id = ?1",
+            params![id.as_str(), json(routing_overlap)?],
+        )?;
         Ok(())
     }
 
@@ -1242,10 +1485,49 @@ impl StateStore {
                     id: id.clone(),
                     scan_id: ScanId::parse(scan_id).map_err(invalid_id)?,
                     created_at,
-                    summary: from_json(&summary)?,
+                    summary: self.decode_report(id.as_str(), &summary)?,
                 })
             })
             .transpose()
+    }
+
+    fn decode_report(&self, report_id: &str, summary: &str) -> StorageResult<serde_json::Value> {
+        let mut summary: serde_json::Value = from_json(summary)?;
+        if let Some(findings) = summary
+            .get_mut("findings")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let mut details = self.connection.prepare_cached(
+                "SELECT details_json FROM findings WHERE id = ?1 AND report_id = ?2",
+            )?;
+            for finding in findings {
+                if let Some(id) = finding
+                    .get("_stored_finding_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let value: String =
+                        details.query_row(params![id, report_id], |row| row.get(0))?;
+                    *finding = from_json(&value)?;
+                }
+            }
+        }
+        // Rebuild the serialized score from its exact counts. JSON float
+        // parsing can otherwise change the last digit on a cache hit.
+        if let Some(pairs) = summary
+            .pointer_mut("/co_exposed_routing_overlap/items")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for pair in pairs {
+                let basis = &mut pair["basis"];
+                if let (Some(shared), Some(total)) = (
+                    basis["intersection_count"].as_u64(),
+                    basis["union_count"].as_u64().filter(|&total| total > 0),
+                ) {
+                    basis["score"] = serde_json::json!(shared as f64 / total as f64);
+                }
+            }
+        }
+        Ok(summary)
     }
 
     pub fn get_finding(&self, id: &FindingId) -> StorageResult<Option<FindingRecord>> {
@@ -1889,7 +2171,7 @@ impl StateStore {
     }
 
     pub fn export_lifecycle(&self) -> StorageResult<serde_json::Value> {
-        let evidence = query_json_rows(
+        let mut evidence = query_json_rows(
             &self.connection,
             "SELECT json_object(
                 'id', id, 'scan_id', scan_id, 'kind', kind, 'quality', quality,
@@ -1897,6 +2179,21 @@ impl StateStore {
                 'digest', digest, 'details', json(details_json), 'observed_at', observed_at)
              FROM evidence ORDER BY observed_at, id",
         )?;
+        let existing: std::collections::HashSet<_> = evidence
+            .iter()
+            .filter_map(|record| record["id"].as_str().map(str::to_owned))
+            .collect();
+        for record in inference::inferred_exposure(&self.connection, None, None)? {
+            if !existing.contains(record.id.as_str()) {
+                evidence.push(serde_json::to_value(record)?);
+            }
+        }
+        evidence.sort_by(|left, right| {
+            left["observed_at"]
+                .as_i64()
+                .cmp(&right["observed_at"].as_i64())
+                .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+        });
         let usage = query_json_rows(
             &self.connection,
             "SELECT json_object(
@@ -2004,7 +2301,7 @@ impl StateStore {
             "SELECT COALESCE(SUM((
                 SELECT COUNT(*) FROM json_each(p.payload_json, '$.usage') AS usage
                 WHERE COALESCE(
-                    json_extract(usage.value, '$.last_seen_unix'), p.updated_at) < ?1
+                    json_extract(usage.value, '$.last_seen_unix'), p.usage_observed_at, p.updated_at) < ?1
              )), 0) FROM scan_payloads p",
             [cutoff],
             |row| row.get(0),
@@ -2019,9 +2316,10 @@ impl StateStore {
                         FROM json_each(scan_payloads.payload_json, '$.usage') AS usage
                         WHERE COALESCE(
                             json_extract(usage.value, '$.last_seen_unix'),
-                            scan_payloads.updated_at) >= ?1
+                            scan_payloads.usage_observed_at, scan_payloads.updated_at) >= ?1
                     ), json('[]'))
                  ),
+                 usage_observed_at = COALESCE(usage_observed_at, updated_at),
                  updated_at = MAX(
                     scan_payloads.updated_at + 1,
                     CAST(strftime('%s', 'now') AS INTEGER)
@@ -2030,7 +2328,7 @@ impl StateStore {
                 SELECT 1 FROM json_each(scan_payloads.payload_json, '$.usage') AS usage
                 WHERE COALESCE(
                     json_extract(usage.value, '$.last_seen_unix'),
-                    scan_payloads.updated_at) < ?1
+                    scan_payloads.usage_observed_at, scan_payloads.updated_at) < ?1
              )",
             [cutoff],
         )?;
@@ -2453,6 +2751,80 @@ fn migration_v12(transaction: &Transaction<'_>) -> StorageResult<()> {
     Ok(())
 }
 
+fn migration_v13(transaction: &Transaction<'_>) -> StorageResult<()> {
+    transaction.execute_batch(
+        "ALTER TABLE scan_payloads ADD COLUMN compact_bodies INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE scan_payloads ADD COLUMN usage_observed_at INTEGER;
+         CREATE TABLE skill_bodies (
+             digest TEXT PRIMARY KEY, normalized_text TEXT NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE skill_search_keys (
+             skill_id TEXT PRIMARY KEY, fts_rowid INTEGER NOT NULL UNIQUE, digest BLOB
+         ) WITHOUT ROWID;
+         INSERT INTO skill_search_keys (skill_id, fts_rowid)
+         SELECT skill_id, rowid FROM skills_fts;",
+    )?;
+    transaction.execute_batch(
+        "UPDATE reports AS r
+         SET summary_json = json_set(summary_json, '$.findings', (
+             SELECT json_group_array(json(
+                 CASE WHEN f.details_json = entry.value
+                      THEN json_object('_stored_finding_id', f.id, 'title', f.title)
+                      ELSE entry.value END
+             ) ORDER BY entry.key)
+             FROM json_each(r.summary_json, '$.findings') entry
+             LEFT JOIN findings f ON f.id = json_extract(entry.value, '$.id')
+                                AND f.report_id = r.id
+         ))
+         WHERE json_type(summary_json, '$.findings') = 'array'
+           AND NOT EXISTS (
+               SELECT 1 FROM json_each(r.summary_json, '$.findings') WHERE type != 'object'
+           );",
+    )?;
+    let mut scans = transaction.prepare("SELECT scan_id, payload_json FROM scan_payloads")?;
+    let mut rows = scans.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let mut payload = from_json(&row.get::<_, String>(1)?)?;
+        intern_skill_bodies(transaction, &mut payload)?;
+        transaction.execute(
+            "UPDATE scan_payloads SET payload_json = ?1, compact_bodies = 1 WHERE scan_id = ?2",
+            params![json(&payload)?, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn skill_body_values(
+    payload: &mut serde_json::Value,
+) -> impl Iterator<Item = &mut serde_json::Value> {
+    payload
+        .as_object_mut()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| matches!(key.as_str(), "skills" | "skill_content_variants"))
+        .filter_map(|(_, section)| section.as_array_mut())
+        .flatten()
+        .filter_map(|skill| skill.get_mut("normalized_text"))
+}
+
+fn intern_skill_bodies(
+    connection: &Connection,
+    payload: &mut serde_json::Value,
+) -> StorageResult<()> {
+    let mut insert = connection.prepare_cached(
+        "INSERT OR IGNORE INTO skill_bodies (digest, normalized_text) VALUES (?1, ?2)",
+    )?;
+    for value in skill_body_values(payload) {
+        if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+            let digest = hex::encode(Sha256::digest(text));
+            insert.execute(params![digest, text])?;
+            *value = serde_json::Value::String(digest);
+        }
+    }
+    Ok(())
+}
+
 fn table_count(connection: &Connection, table: &str) -> StorageResult<u64> {
     let query = format!("SELECT COUNT(*) FROM {table}");
     Ok(connection.query_row(&query, [], |row| row.get(0))?)
@@ -2466,6 +2838,33 @@ fn query_json_rows(connection: &Connection, query: &str) -> StorageResult<Vec<se
         Ok(serde_json::from_str(&encoded)?)
     })
     .collect()
+}
+
+fn compact_report(summary: &serde_json::Value, findings: &[FindingRecord]) -> serde_json::Value {
+    let mut summary = summary.clone();
+    if let Some(stored) = summary
+        .get_mut("findings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let by_id: std::collections::HashMap<_, _> = findings
+            .iter()
+            .map(|finding| (finding.id.as_str(), finding))
+            .collect();
+        for value in stored {
+            if let Some(finding) = value
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| by_id.get(id))
+                .filter(|finding| finding.details == *value)
+            {
+                *value = serde_json::json!({
+                    "_stored_finding_id": finding.id,
+                    "title": finding.title,
+                });
+            }
+        }
+    }
+    summary
 }
 
 fn save_finding(transaction: &Transaction<'_>, finding: &FindingRecord) -> StorageResult<()> {
@@ -2859,6 +3258,89 @@ mod tests {
             assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
             assert_eq!(store.lifecycle_counts().unwrap().monthly_usage_rows, 0);
         }
+    }
+
+    #[test]
+    fn v12_migration_preserves_frozen_skill_text_and_report_order() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        for (_, migration) in MIGRATIONS.into_iter().take(12) {
+            migration(&transaction).unwrap();
+        }
+        transaction.pragma_update(None, "user_version", 12).unwrap();
+        let scan = scan();
+        let first = FindingId::new();
+        let second = FindingId::new();
+        let report = ReportId::new();
+        let skill = SkillId::new();
+        let body = "distinct normalized text from a retained v12 payload";
+        let scan_payload = serde_json::json!({
+            "skills": [{ "id": skill, "normalized_text": body }],
+            "skill_content_variants": [{ "id": skill, "normalized_text": body }]
+        });
+        let first_detail = serde_json::json!({ "id": first, "title": "First" });
+        let second_detail = serde_json::json!({ "id": second, "title": "Second" });
+        let report_summary = serde_json::json!({"findings": [second_detail, first_detail]});
+        transaction
+            .execute(
+                "INSERT INTO scans VALUES (?1, 1, 2, 'completed', '[]')",
+                [scan.id.as_str()],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO scan_payloads VALUES (?1, ?2, 2)",
+                params![scan.id.as_str(), scan_payload.to_string()],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO reports VALUES (?1, ?2, 3, ?3, 2)",
+                params![
+                    report.as_str(),
+                    scan.id.as_str(),
+                    report_summary.to_string()
+                ],
+            )
+            .unwrap();
+        for (id, detail) in [(first, first_detail), (second, second_detail)] {
+            transaction
+                .execute(
+                    "INSERT INTO findings VALUES (?1, ?2, 'usage', 'info', ?3, 'summary', ?4)",
+                    params![
+                        id.as_str(),
+                        report.as_str(),
+                        detail["title"].as_str(),
+                        detail.to_string()
+                    ],
+                )
+                .unwrap();
+        }
+        transaction
+            .execute(
+                "INSERT INTO skills_fts VALUES (?1, 'skill', '', '', ?2)",
+                params![skill.as_str(), body],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+
+        let store = StateStore::initialize(connection).unwrap();
+        assert_eq!(table_count(&store.connection, "skill_bodies").unwrap(), 1);
+        assert_eq!(store.scan_payload(&scan.id).unwrap(), Some(scan_payload));
+        assert_eq!(
+            store.get_report(&report).unwrap().unwrap().summary,
+            report_summary
+        );
+        let raw_summary: String = store
+            .connection
+            .query_row(
+                "SELECT summary_json FROM reports WHERE id = ?1",
+                [report.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw_summary.contains("_stored_finding_id"));
+        assert_eq!(store.search_skill_ids("retained", 10).unwrap(), [skill]);
     }
 
     #[test]
@@ -4358,6 +4840,74 @@ mod tests {
             store.latest_scan_payload().unwrap().unwrap();
         assert_eq!(payload["usage"], serde_json::json!([]));
         assert_eq!(payload["coverage"][0]["denominator_reliable"], false);
+    }
+
+    #[test]
+    fn deferred_snapshot_does_not_restart_unknown_event_retention() {
+        let store = StateStore::open_in_memory().unwrap();
+        let mut original = scan();
+        original.completed_at = Some(200);
+        store.save_scan(&original).unwrap();
+        let usage = serde_json::json!({
+            "agent": "codex",
+            "skill_id": SkillId::new(),
+            "stage": "exposed",
+            "quality": "inferred",
+            "event_count": 1,
+            "first_seen_unix": null,
+            "last_seen_unix": null,
+            "source_path_digest": "source"
+        });
+        store
+            .save_scan_payload(&original.id, &serde_json::json!({"usage": [usage]}))
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE scan_payloads SET updated_at = 200 WHERE scan_id = ?1",
+                [original.id.as_str()],
+            )
+            .unwrap();
+
+        let mut carried = scan();
+        carried.completed_at = Some(350);
+        store.save_scan(&carried).unwrap();
+        store
+            .save_scan_payload(
+                &carried.id,
+                &serde_json::json!({
+                    "session_sampling_deferred": true,
+                    "usage": [usage],
+                }),
+            )
+            .unwrap();
+        let evidence = store.inferred_exposure_evidence(&carried.id).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].observed_at, 200);
+        assert_eq!(
+            store.export_lifecycle().unwrap()["evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .purge_usage_before(300)
+                .unwrap()
+                .deleted_payload_usage_summaries,
+            2
+        );
+        assert!(
+            store
+                .inferred_exposure_evidence(&carried.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.export_lifecycle().unwrap()["evidence"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

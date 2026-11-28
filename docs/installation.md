@@ -163,7 +163,7 @@ skillroster apply <plan-id> --json
 ```
 
 Published CLI v1.9.1 bundles Bootstrap content version 1.8.54.
-The source tree is **v1.9.1**.
+The source tree is **v1.10.0**.
 Its bundled Bootstrap content version is 1.8.54. CLI and Bootstrap versions can
 differ intentionally when CLI behavior changes without changing the Bootstrap
 instructions.

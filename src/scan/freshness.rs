@@ -3,7 +3,32 @@ use super::*;
 /// A cheap change detector, never a replacement for verified package hashes.
 /// No Skill bytes are read and directory links are followed only inside the
 /// same resolved roots approved by Scan. Incomplete walks cannot bless reuse.
-pub(crate) fn filesystem_fingerprint(options: &ScanOptions) -> Option<String> {
+pub(crate) const METADATA_ENTRY_LIMIT: usize = 100_000;
+
+#[derive(Debug)]
+pub(crate) struct MetadataBudgetExceeded;
+
+impl std::fmt::Display for MetadataBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Skill inventory exceeds the {METADATA_ENTRY_LIMIT}-entry freshness check. Reduce the selected roots for automatic refresh, or use explicit scan and unpinned CLI find."
+        )
+    }
+}
+
+impl std::error::Error for MetadataBudgetExceeded {}
+
+pub(crate) fn filesystem_fingerprint(
+    options: &ScanOptions,
+) -> Result<Option<String>, MetadataBudgetExceeded> {
+    fingerprint_with_limit(options, METADATA_ENTRY_LIMIT)
+}
+
+fn fingerprint_with_limit(
+    options: &ScanOptions,
+    limit: usize,
+) -> Result<Option<String>, MetadataBudgetExceeded> {
     let home = normalized_root(&options.home);
     let mut roots = known_agent_roots(&home)
         .into_iter()
@@ -63,14 +88,42 @@ pub(crate) fn filesystem_fingerprint(options: &ScanOptions) -> Option<String> {
     let mut walk = MetadataWalk {
         digest: Sha256::new(),
         approved,
-        remaining: 100_000,
+        remaining: limit,
+        exceeded: false,
     };
-    walk.digest.update(b"skillroster-filesystem-metadata-v1");
+    walk.digest.update(b"skillroster-filesystem-metadata-v2");
     walk.record(&home.join(".codex/config.toml"));
-    for (root, hermes) in roots {
-        walk.visit(&root, options.max_depth, None, hermes, &mut BTreeSet::new())?;
+    walk.record(&crate::hermes_visibility::config_path(&home));
+    let claude_settings = std::iter::once(home.join(".claude/skills"))
+        .chain(
+            options
+                .explicit_skill_roots
+                .iter()
+                .filter(|root| root.agent == AgentKind::ClaudeCode)
+                .map(|root| root.path.clone()),
+        )
+        .flat_map(|root| crate::claude_visibility::settings_paths(&home, &root))
+        .collect::<BTreeSet<_>>();
+    for path in claude_settings {
+        walk.record(&path);
     }
-    Some(format!("{:x}", walk.digest.finalize()))
+    for agent in &options.excluded_session_agents {
+        walk.digest.update(agent.id().as_bytes());
+        walk.digest.update([0]);
+    }
+    for (root, hermes) in roots {
+        if walk
+            .visit(&root, options.max_depth, None, hermes, &mut BTreeSet::new())
+            .is_none()
+        {
+            return if walk.exceeded {
+                Err(MetadataBudgetExceeded)
+            } else {
+                Ok(None)
+            };
+        }
+    }
+    Ok(Some(format!("{:x}", walk.digest.finalize())))
 }
 
 // Missing roots need the same lexical normalization as Snapshot configuration:
@@ -97,9 +150,19 @@ struct MetadataWalk {
     digest: Sha256,
     approved: Vec<PathBuf>,
     remaining: usize,
+    exceeded: bool,
 }
 
 impl MetadataWalk {
+    fn consume_entry(&mut self) -> Option<()> {
+        if self.remaining == 0 {
+            self.exceeded = true;
+            return None;
+        }
+        self.remaining -= 1;
+        Some(())
+    }
+
     fn record(&mut self, path: &Path) -> Option<fs::Metadata> {
         self.digest.update(path.as_os_str().as_encoded_bytes());
         self.digest.update([0]);
@@ -151,7 +214,7 @@ impl MetadataWalk {
         hermes: bool,
         ancestors: &mut BTreeSet<PathBuf>,
     ) -> Option<()> {
-        self.remaining = self.remaining.checked_sub(1)?;
+        self.consume_entry()?;
         let Some(metadata) = self.record(path) else {
             return Some(());
         };
@@ -203,6 +266,7 @@ impl MetadataWalk {
                     .collect::<io::Result<Vec<_>>>()
                     .ok()?;
                 if entries.len() > self.remaining {
+                    self.exceeded = true;
                     return None;
                 }
                 entries
@@ -235,7 +299,7 @@ impl MetadataWalk {
             if next_package.is_some_and(|value| value > MAX_SKILL_PACKAGE_DEPTH)
                 || (package_depth.is_none() && depth == 0)
             {
-                self.remaining = self.remaining.checked_sub(1)?;
+                self.consume_entry()?;
                 self.record(&child);
                 continue;
             }
@@ -254,6 +318,14 @@ impl MetadataWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_budget_cannot_be_mistaken_for_a_reusable_signature() {
+        let home = tempfile::tempdir().unwrap();
+        let options = ScanOptions::for_home(home.path());
+        assert!(fingerprint_with_limit(&options, 1).is_err());
+        assert!(filesystem_fingerprint(&options).unwrap().is_some());
+    }
 
     #[test]
     fn hermes_nested_target_changes_invalidate_fingerprint() {

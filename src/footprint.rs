@@ -41,7 +41,7 @@ pub struct ExposedBytes {
 }
 
 impl ExposedBytes {
-    fn add(&mut self, measurement: Option<&EntrypointBytes>) {
+    pub(crate) fn add(&mut self, measurement: Option<&EntrypointBytes>) {
         self.default_exposed_placement_count += 1;
         if let Some(bytes) = measurement {
             self.exposed_metadata_bytes += bytes.metadata_bytes;

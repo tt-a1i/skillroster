@@ -38,18 +38,25 @@ mod content_choice;
 use bootstrap_history::{LEGACY_COMPLETE_BOOTSTRAP_PACKAGES, LEGACY_SINGLE_FILE_BOOTSTRAPS};
 mod error;
 mod find;
+mod finding_diff;
 use find::*;
 mod human_review;
 mod inspection;
 use human_review::{human_plan_preview, human_undo_preview, require_human_confirmation};
 mod interactive;
+mod library_preview;
 mod library_visibility;
+mod project_find;
 mod roster_guidance;
 mod shared_adoption;
+mod usage_storage;
+mod verified_load;
 use roster_guidance::{finding_roster_planning, finding_roster_planning_decision};
+use usage_storage::restore_inferred_exposure_ids;
+use verified_load::verified_skill_placement_load;
 
-pub(crate) use inspection::run_mcp_find_process;
-use inspection::scan_command;
+use crate::query::group_review::entrypoint_comparison;
+use inspection::{cached_report, scan_command};
 
 use content_choice::{
     add_declared_content_resolution, bind_content_choices, declared_content_choice,
@@ -89,20 +96,16 @@ pub struct Output {
 
 pub fn run(cli: Cli) -> Result<Output> {
     let action_context = ActionContext::from_cli(&cli)?;
-    run_with_context(cli, &action_context, false)
+    run_with_context(cli, &action_context)
 }
 
 pub fn run_process(cli: Cli) -> Result<(ActionContext, Result<Output>)> {
     let action_context = ActionContext::from_process(&cli)?;
-    let output = run_with_context(cli, &action_context, false);
+    let output = run_with_context(cli, &action_context);
     Ok((action_context, output))
 }
 
-fn run_with_context(
-    cli: Cli,
-    action_context: &ActionContext,
-    refresh_find: bool,
-) -> Result<Output> {
+fn run_with_context(cli: Cli, action_context: &ActionContext) -> Result<Output> {
     if matches!(cli.command, Some(Command::Init(_))) {
         interactive::require_terminal(cli.json).map_err(error::before_mutation)?;
     }
@@ -147,10 +150,23 @@ fn run_with_context(
             });
         }
     }
+    if matches!(cli.command, Some(Command::Check | Command::Find(_))) {
+        let find = match &cli.command {
+            Some(Command::Find(args)) => Some(args),
+            _ => None,
+        };
+        return inspection::read_command(
+            action_context,
+            &home,
+            &state_dir,
+            &cli.roots,
+            &cli.source_roots,
+            find,
+        );
+    }
     // Shared guards let Agent read/analysis commands run concurrently while
     // still excluding lifecycle deletion and filesystem mutations on Windows.
-    let state_lock = if refresh_find || command_requires_exclusive_state_lock(cli.command.as_ref())
-    {
+    let state_lock = if command_requires_exclusive_state_lock(cli.command.as_ref()) {
         change::StateLock::acquire_exclusive(&state_dir)?
     } else {
         let shared = change::StateLock::acquire_shared(&state_dir)?;
@@ -165,7 +181,22 @@ fn run_with_context(
     state_security::secure_state_layout(&state_dir)
         .with_context(|| format!("cannot secure state layout {}", state_dir.display()))?;
 
-    let (command, mut result, warnings, mut actions) = match cli.command {
+    let needs_session_evidence = match cli.command.as_ref() {
+        Some(Command::Report(args)) => args.finding.is_none() && args.routing_overlap.is_none(),
+        Some(Command::Plan(args)) => args.show.is_none(),
+        _ => false,
+    };
+    if needs_session_evidence && store.latest_sampling_deferred()? {
+        scan_command(
+            &store,
+            &home,
+            &state_dir,
+            parse_explicit_roots(&cli.roots)?,
+            parse_source_roots(&cli.source_roots)?,
+            true,
+        )?;
+    }
+    let (command, result, warnings, actions) = match cli.command {
         None => {
             let readiness = readiness_decision(&store, &state_dir)?;
             let actions = readiness.actions.clone();
@@ -311,16 +342,7 @@ fn run_with_context(
                 )
             }
         },
-        Some(Command::Check) => {
-            let (result, warnings, actions) = inspection::check_command(
-                &store,
-                &home,
-                &state_dir,
-                &cli.roots,
-                &cli.source_roots,
-            )?;
-            ("check", result, warnings, actions)
-        }
+        Some(Command::Check | Command::Find(_)) => unreachable!("handled by read_command"),
         Some(Command::Init(args)) => {
             let (result, actions) = interactive::init_command(
                 &store,
@@ -345,6 +367,13 @@ fn run_with_context(
             )?;
             ("scan", result, warnings, vec![report_action()])
         }
+        Some(Command::Report(args)) if args.routing_overlap.is_some() => {
+            let [id, rank] = args.routing_overlap.as_deref().expect("routing selector") else {
+                bail!("--routing-overlap requires a Report ID and rank");
+            };
+            let result = inspection::routing_overlap_detail(&store, id, rank)?;
+            ("report", result, vec![], vec![])
+        }
         Some(Command::Report(args)) => {
             let request = if let Some(id) = args.finding.as_deref() {
                 ReportRequest::Finding {
@@ -367,26 +396,17 @@ fn run_with_context(
             } else {
                 ReportRequest::Summary
             };
-            let result = report_command(&store, &state_dir, request)?;
+            let result = finding_diff::report(&store, &state_dir, request, args.diff.as_deref())?;
             let actions = report_actions(&result, request);
             ("report", result, vec![], actions)
-        }
-        Some(Command::Find(args)) => {
-            let (result, warnings, actions) = inspection::find_with_snapshot(
-                &store,
-                &home,
-                &state_dir,
-                &cli.roots,
-                &cli.source_roots,
-                &args,
-                refresh_find,
-            )?;
-            ("find", result, warnings, actions)
         }
         Some(Command::Plan(args)) => {
             let showing_detail = args.show.is_some();
             let result = match args.show.as_deref() {
                 Some(id) => plan_detail_command(&store, id)?,
+                None if args.keep_placement.is_some() => {
+                    library_preview::plan(&store, &state_dir, &args, action_context)?
+                }
                 None if args.finding.is_some() || args.adopt_shared => {
                     roster_guidance::plan_from_finding_or_shared(
                         &store,
@@ -609,8 +629,26 @@ fn run_with_context(
         }
     };
 
+    command_output(
+        action_context,
+        &state_dir,
+        command,
+        result,
+        warnings,
+        actions,
+    )
+}
+
+fn command_output(
+    action_context: &ActionContext,
+    state_dir: &Path,
+    command: &str,
+    mut result: Value,
+    warnings: Vec<String>,
+    mut actions: Vec<SuggestedAction>,
+) -> Result<Output> {
     action_context.apply_result(command, &mut result);
-    state_security::secure_state_layout(&state_dir)
+    state_security::secure_state_layout(state_dir)
         .with_context(|| format!("cannot secure state layout {}", state_dir.display()))?;
     action_context.apply(&mut actions);
     if matches!(command, "home" | "status") {
@@ -675,13 +713,7 @@ fn owned_source_confirmation_temp_name(name: &std::ffi::OsStr) -> bool {
 
 fn command_requires_exclusive_state_lock(command: Option<&Command>) -> bool {
     match command {
-        Some(
-            Command::Check
-            | Command::Init(_)
-            | Command::Scan(_)
-            | Command::Apply(_)
-            | Command::Undo(_),
-        ) => true,
+        Some(Command::Init(_) | Command::Scan(_) | Command::Apply(_) | Command::Undo(_)) => true,
         Some(Command::Setup(args)) => !args.check,
         Some(Command::Report(args)) => args.finding.is_none(),
         Some(Command::Plan(args)) => args.show.is_none(),
@@ -696,7 +728,7 @@ fn command_requires_exclusive_state_lock(command: Option<&Command>) -> bool {
                 | LifecycleCommand::Recovery
                 | LifecycleCommand::Delete(_)
         ),
-        Some(Command::Find(_) | Command::Status | Command::Mcp) | None => false,
+        Some(Command::Check | Command::Find(_) | Command::Status | Command::Mcp) | None => false,
     }
 }
 
@@ -2144,6 +2176,7 @@ fn normalize_public_coverage_details(details: &mut Value) -> Result<()> {
 
 #[derive(Clone, Copy)]
 enum ReportRequest<'a> {
+    Check,
     Summary,
     Findings {
         category: Option<ReportCategory>,
@@ -2246,9 +2279,13 @@ fn report_command(
                 "coverage".into(),
                 finding_coverage_facts(coverage_basis, evidence_quality, &scan),
             );
-            if let Some(planning) =
-                finding_library_planning(&stored, &report.scan_id, &latest_scan_id, &scan)
-            {
+            if let Some(planning) = library_preview::finding_planning(
+                &stored,
+                &report.scan_id,
+                &latest_scan_id,
+                &scan,
+                full,
+            ) {
                 object.insert("planning".into(), planning);
             } else if let Some(planning) = finding_roster_planning(
                 store,
@@ -2263,6 +2300,7 @@ fn report_command(
             }
             add_semantic_overlap_comparison(object, &scan, state_dir)?;
             add_same_name_resolution(object, &scan, state_dir, full);
+            finding_diff::add_hint(object, &scan, state_dir);
             add_declared_content_resolution(object, &scan, state_dir, &report.scan_id, full)?;
             let affected_skill_ids = object
                 .get("affected_skill_ids")
@@ -2292,6 +2330,14 @@ fn report_command(
                 crate::query::FindingKind::FiveStageUsageEvidence,
             ) {
                 let mut evidence = store.finding_evidence(&id)?;
+                let stored_ids: std::collections::HashSet<_> =
+                    evidence.iter().map(|record| record.id.clone()).collect();
+                evidence.extend(
+                    store
+                        .inferred_exposure_evidence(&report.scan_id)?
+                        .into_iter()
+                        .filter(|record| !stored_ids.contains(&record.id)),
+                );
                 for record in &mut evidence {
                     if record.kind == EvidenceKind::Coverage {
                         normalize_public_coverage_details(&mut record.details)?;
@@ -2467,28 +2513,17 @@ fn report_command(
     }
     let (scan_id, scan): (ScanId, ScanResult) = latest_scan(store)?;
     require_content_identity(&scan)?;
-    if let Some(existing) = store.latest_report()? {
-        if existing.scan_id == scan_id
-            && existing.summary["session_coverage_presentation_version"].as_u64()
-                == Some(u64::from(SESSION_COVERAGE_PRESENTATION_VERSION))
-            && report_supports_source_confirmation_kind(&existing)
-            && report_supports_finding_decision_fields(&existing)
-            && existing.summary["exposed_metadata_footprint"].is_object()
-            && existing.summary["overview"].is_object()
-            && existing.summary["semantic_overlap_candidates"].is_object()
-            && (scan.native_visibility.is_none()
-                || existing.summary["native_visibility"].is_object())
-            && (scan.codex_visibility.is_none() || existing.summary["codex_visibility"].is_object())
-            && (scan.hermes_visibility.is_none()
-                || existing.summary["hermes_visibility"].is_object())
-        {
-            let mut report = existing.summary.clone();
-            report["shared_adoption"] = json!(shared_adoption::guidance(&scan, &scan_id));
-            return Ok(select_report_view(&report, request));
-        }
+    if let Some(report) = cached_report(store, &scan_id, &scan, request, true)? {
+        return Ok(report);
     }
     let report = crate::query::build_report(&scan);
     let report_id = ReportId::new();
+    let inferred_exposure_references = scan
+        .usage
+        .iter()
+        .filter(|usage| crate::sqlite::is_inferred_exposure(usage))
+        .map(scan::UsageEvidence::evidence_reference)
+        .collect::<BTreeSet<_>>();
     let findings = report
         .findings
         .iter()
@@ -2497,6 +2532,7 @@ fn report_command(
             let evidence_ids = finding
                 .evidence
                 .iter()
+                .filter(|reference| !inferred_exposure_references.contains(*reference))
                 .map(|reference| evidence_id(&scan_id, reference))
                 .collect::<Result<Vec<_>>>()?;
             let mut record = FindingRecord {
@@ -2543,6 +2579,7 @@ fn report_command(
         .iter()
         .map(|stored| stored.details.clone())
         .collect::<Vec<_>>();
+    let group_review = crate::query::group_review::summarize(&scan, &full_findings);
     prioritize_available_roster_plan(&mut full_findings);
     let finding_rollups = finding_rollups(&full_findings);
     let session_coverage = json!({
@@ -2554,7 +2591,7 @@ fn report_command(
         "missing_root_agents": report.metrics.agents_missing_session_roots,
         "inaccessible_agents": report.metrics.agents_with_inaccessible_session_roots
     });
-    let value = json!({
+    let mut value = json!({
         "report_id": report_id,
         "session_coverage_presentation_version": SESSION_COVERAGE_PRESENTATION_VERSION,
         "roster_guidance_version": 2,
@@ -2594,21 +2631,24 @@ fn report_command(
             }
         },
         "findings": full_findings,
+        "group_review": group_review,
         "finding_rollups": finding_rollups,
         "category_counts": report.category_counts,
         "semantic_overlap_candidates": report.semantic_overlap_candidates,
+        "co_exposed_routing_overlap": inspection::bind_routing_overlap(&report_id, &report.co_exposed_routing_overlap)?,
         "overview": report_overview(&scan, &report),
         "files_changed": false
     });
     store.save_report(
         &ReportRecord {
             id: report_id,
-            scan_id,
+            scan_id: scan_id.clone(),
             created_at: Utc::now().timestamp(),
             summary: value.clone(),
         },
         &findings,
     )?;
+    restore_inferred_exposure_ids(&mut value, &scan, &scan_id, request)?;
     Ok(select_report_view(&value, request))
 }
 
@@ -3102,7 +3142,7 @@ fn add_same_name_resolution(
         let authority = placement_authority_summary(&placements);
         let observations = placements.iter().take(limit).map(|p| json!({
             "placement_id": p.id, "name": scan.observed_skill_for_placement(p).map(|s| &s.name),
-            "path": p.entrypoint, "content_identity_digest": p.content_identity_digest,
+            "agent": p.agent.map(AgentKind::id), "path": p.entrypoint, "content_identity_digest": p.content_identity_digest,
             "package_fingerprint": p.content_digest, "entrypoint_digest": p.entrypoint_digest,
             "mutation_scope": p.mutation_scope,
             "read_state": content_choice::placement_read_state(scan, state_dir, p),
@@ -3131,57 +3171,6 @@ fn add_same_name_resolution(
             "next_step": "compare_variant_content_and_choose_canonical"
         }),
     );
-}
-
-/// Snapshot facts only: entrypoint equality never chooses a package or proves
-/// that supporting files are interchangeable. Counts cover all placements;
-/// the returned digest preview stays bounded independently of Finding detail.
-fn entrypoint_comparison<'a>(placements: impl Iterator<Item = &'a scan::SkillPlacement>) -> Value {
-    let mut digests = BTreeSet::new();
-    let mut package_digests = BTreeSet::new();
-    let mut variant_ids = BTreeSet::new();
-    let mut variants_with_digest = BTreeSet::new();
-    let mut unknown_count = 0;
-    let mut complete_packages = true;
-    for placement in placements {
-        variant_ids.insert(&placement.skill_id);
-        if let Some(digest) = placement.entrypoint_digest.as_deref() {
-            digests.insert(digest);
-            variants_with_digest.insert(&placement.skill_id);
-        } else {
-            unknown_count += 1;
-        }
-        complete_packages &=
-            placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete;
-        package_digests.insert(&placement.content_digest);
-    }
-    let known = !variant_ids.is_empty() && unknown_count == 0;
-    let identical = known && digests.len() == 1;
-    let state = if !known {
-        "unknown"
-    } else if identical {
-        "identical_across_variants"
-    } else {
-        "different_across_variants"
-    };
-    let difference_scope = if identical && complete_packages && package_digests.len() > 1 {
-        "supporting_package_files"
-    } else if known && digests.len() > 1 {
-        "entrypoint_content"
-    } else {
-        "unknown"
-    };
-    json!({
-        "basis": "snapshot_entrypoint_digests",
-        "state": state,
-        "distinct_digest_count": digests.len(),
-        "variant_count_with_digest": variants_with_digest.len(),
-        "variant_count": variant_ids.len(),
-        "unknown_placement_count": unknown_count,
-        "digests": digests.iter().take(10).collect::<Vec<_>>(),
-        "digests_truncated": digests.len() > 10,
-        "difference_scope": difference_scope,
-    })
 }
 
 struct PlacementAuthoritySummary {
@@ -3258,51 +3247,19 @@ fn read_only_placement_reason(
 }
 
 const SEMANTIC_COMPARISON_NAME_LIMIT: usize = 160;
-const SEMANTIC_COMPARISON_DESCRIPTION_LIMIT: usize = 512;
 const SEMANTIC_COMPARISON_METADATA_LIMIT: usize = 256;
-const SEMANTIC_COMPARISON_LIST_LIMIT: usize = 10;
-const SEMANTIC_COMPARISON_LIST_ITEM_LIMIT: usize = 160;
-
-fn bounded_semantic_text(value: &str, limit: usize) -> (String, bool) {
-    let bounded = value.chars().take(limit).collect::<String>();
-    let truncated = value.chars().count() > limit;
-    (bounded, truncated)
-}
-
-fn bounded_semantic_optional_text(value: Option<&str>, limit: usize) -> (Option<String>, bool) {
-    value
-        .map(|value| {
-            let (bounded, truncated) = bounded_semantic_text(value, limit);
-            (Some(bounded), truncated)
-        })
-        .unwrap_or((None, false))
-}
-
-fn bounded_semantic_list<'a>(
-    values: impl IntoIterator<Item = &'a str>,
-    item_limit: usize,
-    character_limit: usize,
-) -> (Vec<String>, usize, bool) {
-    let values = values.into_iter().collect::<Vec<_>>();
-    let count = values.len();
-    let mut truncated = count > item_limit;
-    let bounded = values
-        .into_iter()
-        .take(item_limit)
-        .map(|value| {
-            let (bounded, value_truncated) = bounded_semantic_text(value, character_limit);
-            truncated |= value_truncated;
-            bounded
-        })
-        .collect::<Vec<_>>();
-    (bounded, count, truncated)
-}
 
 fn add_semantic_overlap_comparison(
     object: &mut serde_json::Map<String, Value>,
     scan: &ScanResult,
     state_dir: &Path,
 ) -> Result<()> {
+    use crate::query::{
+        SEMANTIC_COMPARISON_DESCRIPTION_LIMIT, SEMANTIC_COMPARISON_LIST_ITEM_LIMIT,
+        SEMANTIC_COMPARISON_LIST_LIMIT, bounded_semantic_list, bounded_semantic_optional_text,
+        bounded_semantic_text,
+    };
+
     let kind = crate::query::finding_kind_from_stored_value(
         object.get("kind"),
         object.get("title").and_then(Value::as_str).unwrap_or(""),
@@ -3740,7 +3697,7 @@ fn continuity_placement_json(
 
 fn report_actions(result: &Value, request: ReportRequest<'_>) -> Vec<SuggestedAction> {
     match request {
-        ReportRequest::Summary => {
+        ReportRequest::Check | ReportRequest::Summary => {
             let total = result["finding_count"].as_u64().unwrap_or_default();
             let findings = result["findings"].as_array();
             let returned = findings.map_or(0, |findings| findings.len() as u64);
@@ -3956,130 +3913,6 @@ fn placement_owns_physical_source(placement: &scan::SkillPlacement) -> bool {
         .join(root_name)
         .join(relative_directory)
         == *physical_directory
-}
-
-fn finding_library_planning(
-    finding: &FindingRecord,
-    scan_id: &ScanId,
-    latest_scan_id: &ScanId,
-    scan: &ScanResult,
-) -> Option<Value> {
-    let (_, placement_ids) = exact_duplicate_finding_scope(finding, scan).ok()?;
-    if scan_id != latest_scan_id {
-        return Some(json!({
-            "supported": false,
-            "reason": "stale_finding",
-            "snapshot_id": scan_id,
-            "latest_snapshot_id": latest_scan_id
-        }));
-    }
-    let affected = placement_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
-    let protected = scan
-        .placements
-        .iter()
-        .filter(|placement| affected.contains(placement.id.as_str()) && !placement.is_mutable())
-        .collect::<Vec<_>>();
-    let protected_count = protected.len();
-    if !protected.is_empty() {
-        let (reason, next_step) = read_only_placement_reason(&protected);
-        let authority = placement_authority_summary(&protected);
-        let blocked_placements = protected
-            .iter()
-            .take(5)
-            .map(|placement| {
-                json!({
-                    "placement_id": placement.id,
-                    "owned_by_agent": placement.owned_by_agent,
-                    "mutation_scope": placement.mutation_scope,
-                    "provider": placement.provider
-                })
-            })
-            .collect::<Vec<_>>();
-        return Some(json!({
-            "supported": false,
-            "reason": reason,
-            "snapshot_id": scan_id,
-            "protected_placement_count": protected_count,
-            "blocked_placements": blocked_placements,
-            "blocked_placements_truncated": protected_count > 5,
-            "owned_by_agent": authority.owned_by_agent,
-            "mutation_scopes": authority.mutation_scopes,
-            "next_step": next_step
-        }));
-    }
-    let mut physical_groups =
-        std::collections::BTreeMap::<PathBuf, Vec<&scan::SkillPlacement>>::new();
-    for placement in scan
-        .placements
-        .iter()
-        .filter(|placement| affected.contains(placement.id.as_str()) && placement.is_mutable())
-    {
-        physical_groups
-            .entry(placement.physical_directory_or_logical().to_path_buf())
-            .or_default()
-            .push(placement);
-    }
-    let mut candidates = physical_groups
-        .into_values()
-        .filter_map(|placements| {
-            let placement = placements
-                .into_iter()
-                .find(|placement| placement_owns_physical_source(placement))?;
-            let (rank, reason) = if placement.agent.is_none() && !placement.default_exposed {
-                (0_u8, "non_exposed_source")
-            } else if !placement.default_exposed {
-                (1_u8, "non_exposed_owned_placement")
-            } else {
-                (2_u8, "agent_owned_placement")
-            };
-            Some((
-                rank,
-                placement.entrypoint.display().to_string(),
-                json!({
-                    "placement_id": placement.id,
-                    "path": placement.entrypoint,
-                    "agent": placement.agent.map(AgentKind::id),
-                    "default_exposed": placement.default_exposed,
-                    "native_visibility": scan.placement_native_visibility(placement),
-                    "governable": placement.is_mutable(),
-                    "owned_by_agent": placement.owned_by_agent,
-                    "mutation_scope": placement.mutation_scope,
-                    "reason": reason
-                }),
-            ))
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
-    let candidate_count = candidates.len();
-    let candidates = candidates
-        .into_iter()
-        .take(5)
-        .map(|(_, _, value)| value)
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return None;
-    }
-    Some(json!({
-        "supported": true,
-        "decision": "consolidate_exact_duplicates",
-        "snapshot_id": scan_id,
-        "request_field": "finding_library_changes",
-        "allowed_requested_states": ["managed", "hosted"],
-        "canonical_candidate_count": candidate_count,
-        "canonical_candidates_truncated": candidate_count > 5,
-        "canonical_candidates": candidates,
-        "plan_request_template": {
-            "schema_version": 1,
-            "finding_library_changes": [{
-                "finding_id": finding.id,
-                "canonical_placement_id": "<choose a canonical_candidates placement_id>",
-                "requested_state": "<managed|hosted>"
-            }]
-        }
-    }))
 }
 
 #[derive(Default)]
@@ -4470,6 +4303,11 @@ fn source_confirmation_finding_reference(
 
 fn select_report_view(report: &Value, request: ReportRequest<'_>) -> Value {
     match request {
+        ReportRequest::Check => {
+            let mut result = compact_report(report);
+            result["co_exposed_routing_overlap"] = report["co_exposed_routing_overlap"].clone();
+            result
+        }
         ReportRequest::Summary => compact_report(report),
         ReportRequest::Findings {
             category,
@@ -4477,7 +4315,14 @@ fn select_report_view(report: &Value, request: ReportRequest<'_>) -> Value {
             limit,
             offset,
         } => paged_finding_report(report, category, severity, limit, offset),
-        ReportRequest::Exhaustive | ReportRequest::Finding { .. } => report.clone(),
+        ReportRequest::Exhaustive => {
+            let mut result = report.clone();
+            if let Some(result) = result.as_object_mut() {
+                result.remove("co_exposed_routing_overlap");
+            }
+            result
+        }
+        ReportRequest::Finding { .. } => report.clone(),
     }
 }
 
@@ -4789,6 +4634,7 @@ fn compact_report(report: &Value) -> Value {
         "overview": report["overview"],
         "shared_adoption": report["shared_adoption"],
         "findings": compact_findings,
+        "group_review": report["group_review"],
         "finding_rollups": report_finding_rollups(report),
         "category_counts": report["category_counts"],
         "semantic_overlap_candidates": report["semantic_overlap_candidates"],
@@ -5105,7 +4951,9 @@ fn current_readable_skill_paths_with_observations(
     candidates.extend(
         scan.placements
             .iter()
-            .filter(|placement| placement.skill_id == skill_id)
+            .filter(|placement| {
+                placement.skill_id == skill_id && !project_find::is_project(placement)
+            })
             .map(|placement| placement.entrypoint.clone()),
     );
     if let Some(directory_name) = directory_name {
@@ -5136,7 +4984,7 @@ fn current_readable_skill_paths_with_observations(
     for placement in scan
         .placements
         .iter()
-        .filter(|placement| placement.skill_id == skill_id)
+        .filter(|placement| placement.skill_id == skill_id && !project_find::is_project(placement))
     {
         known_fingerprints.insert(placement.content_digest.as_str());
         if let Ok(resolved) = std::fs::canonicalize(&placement.entrypoint) {
@@ -5147,7 +4995,12 @@ fn current_readable_skill_paths_with_observations(
         }
     }
 
-    let mut paths = Vec::new();
+    let mut paths = scan
+        .placements
+        .iter()
+        .filter(|placement| placement.skill_id == skill_id && project_find::is_project(placement))
+        .map(|placement| placement.entrypoint.display().to_string())
+        .collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::new();
     for path in candidates {
         if !seen.insert(path.clone()) || !path.exists() {
@@ -5370,316 +5223,6 @@ struct CurrentSkillPaths {
     paths: Vec<String>,
     drifted: bool,
     source_confirmation_required: bool,
-}
-
-fn verified_skill_placement_load(
-    scan_id: &ScanId,
-    scan: &ScanResult,
-    state_dir: &Path,
-    matched: &crate::query::FindMatch,
-    ambiguity_retry_argv: Option<Vec<String>>,
-    selected_placement_id: Option<&str>,
-) -> Result<Value> {
-    let blocked = |reason, path, expected_digest, actual_digest| SkillLoadBlocked {
-        reason,
-        skill_id: matched.skill_id.clone(),
-        skill_name: matched.name.clone(),
-        path,
-        roster_state: matched.roster_state.clone(),
-        mutation_scopes: matched
-            .mutation_scopes
-            .iter()
-            .map(|scope| scope.id().to_owned())
-            .collect(),
-        expected_digest,
-        actual_digest,
-        retry_argv: ambiguity_retry_argv.clone(),
-        retrieval: None,
-    };
-
-    if matched.variant_count != 1 {
-        return Err(blocked("same_name_variants_ambiguous", None, None, None).into());
-    }
-    if matched.roster_state == "archived" {
-        return Err(blocked("archived_skill_not_routable", None, None, None).into());
-    }
-
-    let mut placements = scan
-        .placements
-        .iter()
-        .filter(|placement| placement.skill_id == matched.skill_id)
-        .filter(|placement| selected_placement_id.is_none_or(|id| placement.id == id))
-        .collect::<Vec<_>>();
-    // Identity ranking is already complete; prefer the Agent's active surface
-    // over inventory-only exact copies before applying the existing safety gates.
-    placements.sort_by(|left, right| {
-        (!left.default_exposed, &left.entrypoint).cmp(&(!right.default_exposed, &right.entrypoint))
-    });
-    if placements.is_empty() {
-        return Err(blocked("placement_missing_from_snapshot", None, None, None).into());
-    }
-    if placements.iter().all(|placement| {
-        placement
-            .mutation_scope
-            .is_none_or(|scope| scope == scan::MutationScope::UntrustedExternal)
-    }) {
-        return Err(blocked("untrusted_external_source", None, None, None).into());
-    }
-    if placements.iter().all(|placement| {
-        placement.fingerprint_completeness != scan::FingerprintCompleteness::Complete
-    }) {
-        return Err(blocked("package_fingerprint_incomplete", None, None, None).into());
-    }
-    if placements
-        .iter()
-        .filter(|placement| {
-            placement
-                .mutation_scope
-                .is_some_and(|scope| scope != scan::MutationScope::UntrustedExternal)
-                && placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete
-        })
-        .all(|placement| placement.entrypoint_digest.is_none())
-    {
-        return Err(blocked("legacy_snapshot_requires_rescan", None, None, None).into());
-    }
-
-    // Retry only frozen exact package copies. Each attempt runs the full fresh
-    // verifier below; neither a shared declared ID nor routing equivalence can
-    // substitute for matching package bytes. An explicit placement never retries.
-    if selected_placement_id.is_none() {
-        let eligible = placements
-            .iter()
-            .copied()
-            .filter(|placement| {
-                placement
-                    .mutation_scope
-                    .is_some_and(|scope| scope != scan::MutationScope::UntrustedExternal)
-                    && placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete
-                    && placement.entrypoint_digest.is_some()
-            })
-            .collect::<Vec<_>>();
-        if let Some(preferred) = eligible.first() {
-            let mut first_error = None;
-            for placement in eligible.iter().filter(|placement| {
-                placement.content_digest == preferred.content_digest
-                    && placement.content_identity_digest == preferred.content_identity_digest
-                    && placement.entrypoint_digest == preferred.entrypoint_digest
-            }) {
-                match verified_skill_placement_load(
-                    scan_id,
-                    scan,
-                    state_dir,
-                    matched,
-                    ambiguity_retry_argv.clone(),
-                    Some(&placement.id),
-                ) {
-                    Ok(loaded) => return Ok(loaded),
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                    }
-                }
-            }
-            if let Some(error) = first_error {
-                return Err(error);
-            }
-        }
-    }
-
-    let placement = placements
-        .into_iter()
-        .find(|placement| {
-            placement
-                .mutation_scope
-                .is_some_and(|scope| scope != scan::MutationScope::UntrustedExternal)
-                && placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete
-                && placement.entrypoint_digest.is_some()
-        })
-        .ok_or_else(|| blocked("eligible_placement_missing", None, None, None))?;
-    let observed = scan
-        .observed_skill_for_placement(placement)
-        .filter(|_| placement.content_identity_digest.is_some())
-        .ok_or_else(|| {
-            blocked(
-                "placement_routing_identity_missing",
-                Some(placement.entrypoint.clone()),
-                None,
-                None,
-            )
-        })?;
-    let path = placement.entrypoint.clone();
-    let expected_entrypoint_digest = placement.entrypoint_digest.clone().ok_or_else(|| {
-        blocked(
-            "legacy_snapshot_requires_rescan",
-            Some(path.clone()),
-            None,
-            None,
-        )
-    })?;
-    let before = std::fs::canonicalize(&path).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    let mut allowed_roots = scan
-        .roots
-        .iter()
-        .filter(|root| root.kind == RootKind::Skills && root.status == scan::RootStatus::Included)
-        .filter_map(|root| std::fs::canonicalize(&root.path).ok())
-        .collect::<Vec<_>>();
-    if let Ok(library) = std::fs::canonicalize(state_dir.join("library")) {
-        allowed_roots.push(library);
-    }
-    if !before.is_file() || !allowed_roots.iter().any(|root| before.starts_with(root)) {
-        return Err(blocked(
-            "entrypoint_escapes_approved_roots",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest),
-            None,
-        )
-        .into());
-    }
-    placement
-        .validated_physical_directory()
-        .map_err(|_| blocked("physical_source_drift", Some(path.clone()), None, None))?;
-    if before.parent() != placement.physical_directory.as_deref() {
-        return Err(blocked("physical_source_drift", Some(path.clone()), None, None).into());
-    }
-    let metadata = std::fs::metadata(&before).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    if metadata.len() > MAX_AGENT_LOADED_SKILL_BYTES {
-        return Err(blocked(
-            "entrypoint_exceeds_content_limit",
-            Some(path),
-            Some(expected_entrypoint_digest),
-            None,
-        )
-        .into());
-    }
-    let bytes = std::fs::read(&before).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AGENT_LOADED_SKILL_BYTES {
-        return Err(blocked(
-            "entrypoint_exceeds_content_limit",
-            Some(path),
-            Some(expected_entrypoint_digest),
-            None,
-        )
-        .into());
-    }
-    let actual_entrypoint_digest = content_digest(&bytes);
-    if actual_entrypoint_digest != expected_entrypoint_digest {
-        return Err(blocked(
-            "entrypoint_content_drift",
-            Some(path),
-            Some(expected_entrypoint_digest),
-            Some(actual_entrypoint_digest),
-        )
-        .into());
-    }
-    let content = String::from_utf8(bytes).map_err(|_| {
-        blocked(
-            "entrypoint_not_utf8",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            Some(actual_entrypoint_digest.clone()),
-        )
-    })?;
-    let (actual_id, actual_package_digest) =
-        scan::inspect_skill_identity(&before).map_err(|_| {
-            blocked(
-                "package_identity_unreadable",
-                Some(path.clone()),
-                Some(placement.content_digest.clone()),
-                None,
-            )
-        })?;
-    let after = std::fs::canonicalize(&path).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    if before != after
-        || actual_id != matched.skill_id
-        || actual_package_digest != placement.content_digest
-    {
-        return Err(blocked(
-            "package_identity_drift",
-            Some(path),
-            Some(placement.content_digest.clone()),
-            Some(actual_package_digest),
-        )
-        .into());
-    }
-
-    let read_authority = match placement.mutation_scope {
-        Some(scan::MutationScope::Mutable) => "agent_or_managed_root",
-        Some(scan::MutationScope::ProviderReadOnly) => "provider_read_only",
-        Some(scan::MutationScope::SharedReadOnly) => "shared_agent_root_read_only",
-        Some(scan::MutationScope::DurableReadOnly) => "confirmed_durable_read_only",
-        Some(scan::MutationScope::UntrustedExternal) | None => unreachable!("filtered above"),
-    };
-    let mut loaded = json!({
-        "selection": {
-            "rank": matched.rank,
-            "skill_id": matched.skill_id,
-            "name": observed.name,
-            "placement_id": placement.id,
-            "content_identity_digest": placement.content_identity_digest,
-            "snapshot_id": scan_id,
-            "ranking_evidence": crate::query::routing_relevance_evidence(matched),
-            "ranking_evidence_scope": "loaded_identity",
-            "evidence_quality": matched.evidence_quality,
-            "evidence_quality_scope": matched.evidence_quality_scope,
-        },
-        "content": {
-            "path": placement.entrypoint,
-            "media_type": "text/markdown; charset=utf-8",
-            "byte_length": content.len(),
-            "sha256": actual_entrypoint_digest,
-            "complete": true,
-            "text": content,
-        },
-        "governance": {
-            "roster_state": matched.roster_state,
-            "read_authority": read_authority,
-            "content_endorsed": false,
-            "owned_by_agent": placement.owned_by_agent,
-            "mutation_scope": placement.mutation_scope,
-            "governable": placement.is_mutable(),
-            "provider": placement.provider,
-        },
-        "verification": {
-            "identity_matches_snapshot": true,
-            "entrypoint_digest_matches_snapshot": true,
-            "package_fingerprint_matches_snapshot": true,
-            "package_fingerprint_complete": true,
-            "package_fingerprint": actual_package_digest,
-            "content_limit_bytes": MAX_AGENT_LOADED_SKILL_BYTES,
-        },
-        "task_success": "not_evaluated",
-    });
-    if let Some(prior) = &matched.local_usage_prior {
-        loaded["selection"]["local_usage_prior"] = json!(prior);
-    }
-    Ok(loaded)
 }
 
 fn plan_command(
@@ -7854,6 +7397,9 @@ fn apply_command(store: &StateStore, id: &str, state_lock: &change::StateLock) -
         &scan,
         Some(&record.input["reuse_identity"]),
     )?;
+    if shared_adoption {
+        shared_adoption::validate_live_consumers(&prepared, &scan)?;
+    }
     if !shared_adoption {
         validate_governance_fingerprint_completeness(&prepared, &scan)?;
     }
@@ -8716,6 +8262,7 @@ fn setup_command_with_manifests_for_agent<'a>(
 }
 
 fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Result<()> {
+    store.register_unmapped_fts_rows()?;
     let observed_at = Utc::now().timestamp();
     let mut agent_ids = std::collections::BTreeMap::new();
     for agent in AgentKind::ALL {
@@ -9005,6 +8552,9 @@ fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Res
         )?;
     }
 
+    if scan.session_sampling_deferred {
+        return Ok(());
+    }
     for usage in &scan.usage {
         let Some(skill_id) = skill_ids.get(&usage.skill_id).cloned() else {
             continue;
@@ -9014,7 +8564,23 @@ fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Res
         };
         let agent_id = agent_ids[&usage.agent].clone();
         let reference = usage.evidence_reference();
-        let evidence_id = save_reference_evidence(
+        let event = UsageEvent {
+            evidence_id: evidence_id(scan_id, &reference)?,
+            skill_id: skill_id.clone(),
+            agent_id,
+            stage: usage_stage(usage.stage),
+            quality: evidence_quality(usage.quality),
+            source_path_digest: usage.source_path_digest.clone(),
+            observed_event_count: usage.event_count,
+            occurred_at: usage
+                .last_seen_unix
+                .and_then(|value| i64::try_from(value).ok()),
+            outcome: None,
+        };
+        if crate::sqlite::is_inferred_exposure(usage) && store.usage_event_exists(&event)? {
+            continue;
+        }
+        save_reference_evidence(
             store,
             scan_id,
             &reference,
@@ -9038,19 +8604,7 @@ fn persist_index(store: &StateStore, scan_id: &ScanId, scan: &ScanResult) -> Res
             }),
             observed_at,
         )?;
-        store.save_usage_event(&UsageEvent {
-            evidence_id,
-            skill_id,
-            agent_id,
-            stage: usage_stage(usage.stage),
-            quality: evidence_quality(usage.quality),
-            source_path_digest: usage.source_path_digest.clone(),
-            observed_event_count: usage.event_count,
-            occurred_at: usage
-                .last_seen_unix
-                .and_then(|value| i64::try_from(value).ok()),
-            outcome: None,
-        })?;
+        store.save_usage_event(&event)?;
     }
     Ok(())
 }
@@ -12244,10 +11798,14 @@ mod recovery_tests {
             let mut wrong = finding.clone();
             wrong.details["kind"] = wrong_kind;
             assert!(exact_duplicate_finding_scope(&wrong, &scan).is_err());
-            assert!(finding_library_planning(&wrong, &scan_id, &scan_id, &scan).is_none());
+            assert!(
+                library_preview::finding_planning(&wrong, &scan_id, &scan_id, &scan, false)
+                    .is_none()
+            );
         }
 
-        let planning = finding_library_planning(&finding, &scan_id, &scan_id, &scan).unwrap();
+        let planning =
+            library_preview::finding_planning(&finding, &scan_id, &scan_id, &scan, false).unwrap();
 
         assert_eq!(planning["supported"], false);
         assert_eq!(planning["reason"], "provider_managed_read_only");

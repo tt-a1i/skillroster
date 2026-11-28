@@ -339,3 +339,131 @@ fn complete_snapshot_package_that_becomes_bounded_requires_rescan() {
     assert_eq!(f.pending(), pending);
     assert_eq!(f.tree(), before);
 }
+
+#[cfg(unix)]
+#[test]
+fn keep_placement_matches_stdin_and_applies_and_undoes_the_chosen_source() {
+    let f = Fixture::new();
+    let before = f.tree();
+    let request = f.request("managed", false);
+    let change = &request["finding_library_changes"][0];
+    let (finding, placement) = (
+        change["finding_id"].as_str().unwrap(),
+        change["canonical_placement_id"].as_str().unwrap(),
+    );
+    let detail = f.ok(&["report", "--finding", finding], None);
+    let choices = detail["result"]["planning"]["keep_placement_choices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(choices.len(), 2);
+    assert!(choices[0]["path"].as_str().unwrap() < choices[1]["path"].as_str().unwrap());
+    assert_eq!(choices[1]["path"], json!(f.codex.join("SKILL.md")));
+    let preview = choices[1]["preview_argv"].as_array().unwrap();
+    assert!(preview.ends_with(&[
+        json!("plan"),
+        json!("--finding"),
+        json!(finding),
+        json!("--keep-placement"),
+        json!(placement)
+    ]));
+
+    let args = ["plan", "--finding", finding, "--keep-placement", placement];
+    let cli = f.ok(&args, None);
+    let stdin = f.ok(&["plan", "--stdin"], Some(&request));
+    for key in [
+        "state",
+        "affected",
+        "impact",
+        "change_summary",
+        "diff_summary",
+    ] {
+        assert_eq!(cli["result"][key], stdin["result"][key], "{key}");
+    }
+    let result = &cli["result"];
+    assert_eq!(result["state"], "ready");
+    assert_eq!(
+        result["impact"]["items"][0]["after"]["canonical_path"],
+        json!(f.codex)
+    );
+    assert_eq!(
+        result["impact"]["items"][0]["replacement_paths"],
+        json!([f.claude])
+    );
+    assert_eq!(
+        result["impact"]["totals"]["before"]["physical_source_count"],
+        2
+    );
+    assert_eq!(
+        result["impact"]["totals"]["after"]["physical_source_count"],
+        1
+    );
+    assert_eq!(
+        result["impact"]["totals"]["before"]["default_exposed_placement_count"],
+        result["impact"]["totals"]["after"]["default_exposed_placement_count"]
+    );
+    assert_eq!(f.tree(), before);
+
+    let human = Command::new(env!("CARGO_BIN_EXE_skillroster"))
+        .args(["--home"])
+        .arg(&f.home)
+        .arg("--state-dir")
+        .arg(&f.state)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("COLUMNS", "80")
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    for item in [
+        "Keep source at",
+        "1 → links",
+        "Codex",
+        "Claude",
+        "sources 2→1",
+        "default-exposed 2→2",
+        "plan_",
+    ] {
+        assert!(human.contains(item), "{human}");
+    }
+
+    let applied = f.ok(&["apply", result["plan_id"].as_str().unwrap()], None);
+    assert_eq!(applied["result"]["verification"], "passed");
+    assert!(fs::symlink_metadata(&f.codex).unwrap().is_dir());
+    assert!(fs::symlink_metadata(&f.claude).unwrap().is_symlink());
+    assert_eq!(
+        fs::canonicalize(&f.claude).unwrap(),
+        fs::canonicalize(&f.codex).unwrap()
+    );
+    assert_eq!(
+        fs::read(f.claude.join("references/guide.txt")).unwrap(),
+        b"original support\n"
+    );
+    let undo = f.ok(
+        &["undo", applied["result"]["receipt_id"].as_str().unwrap()],
+        None,
+    );
+    assert_eq!(undo["result"]["verification"], "passed");
+    assert_eq!(f.tree(), before);
+}
+
+#[test]
+fn keep_placement_refuses_a_drifted_original() {
+    let f = Fixture::new();
+    let request = f.request("managed", false);
+    let change = &request["finding_library_changes"][0];
+    let (finding, placement) = (
+        change["finding_id"].as_str().unwrap(),
+        change["canonical_placement_id"].as_str().unwrap(),
+    );
+    f.edit(&f.codex.join("references/guide.txt"));
+    let before = f.tree();
+    let (ok, result) = f.call(
+        &["plan", "--finding", finding, "--keep-placement", placement],
+        None,
+    );
+    assert!(!ok);
+    f.assert_rescan(&result, &f.codex.join("SKILL.md"), true);
+    assert_eq!(f.pending(), 0);
+    assert_eq!(f.tree(), before);
+}

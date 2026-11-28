@@ -138,6 +138,28 @@ impl ActionContext {
                 }
             }
             "report" | "check" => {
+                for (pointer, key) in [
+                    ("/group_review/items", "detail_argv"),
+                    ("/co_exposed_routing_overlap/items", "detail_argv"),
+                    ("/planning/keep_placement_choices", "preview_argv"),
+                ] {
+                    for item in result
+                        .pointer_mut(pointer)
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(argv) = item.get_mut(key) {
+                            self.apply_json_argv(argv);
+                        }
+                    }
+                }
+                if let Some(argv) = result.pointer_mut("/pair/detail_argv") {
+                    self.apply_json_argv(argv);
+                }
+                if let Some(argv) = result.pointer_mut("/resolution/diff_argv") {
+                    self.apply_json_argv(argv);
+                }
                 for root in result
                     .get_mut("project_local_skill_roots")
                     .and_then(Value::as_array_mut)

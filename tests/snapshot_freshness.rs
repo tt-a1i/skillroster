@@ -237,3 +237,203 @@ fn project_skill_directories_are_only_explicit_selection_hints() {
             == 1
     );
 }
+
+fn cli(temp: &TempDir, args: &[&str]) -> Value {
+    let output = command(temp).arg("--json").args(args).output().unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn snapshot(temp: &TempDir) -> Value {
+    let store =
+        skillroster::sqlite::StateStore::open(temp.path().join("state/skillroster.db")).unwrap();
+    store.latest_scan_payload::<Value>().unwrap().unwrap().1
+}
+
+#[test]
+fn claude_user_and_selected_project_settings_hermes_and_exclusions_invalidate_alone() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("project/.claude");
+    for path in [
+        home.join(".claude/skills"),
+        home.join(".hermes/skills"),
+        project.join("skills"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let root = format!("claude-code={}", project.join("skills").display());
+    let run = || cli(&temp, &["--root", &root, "check"])["result"].clone();
+    let mut current = run();
+    for (path, bytes) in [
+        (home.join(".claude/settings.json"), "{}"),
+        (project.join("settings.json"), "{}"),
+        (project.join("settings.local.json"), "{}"),
+        (home.join(".hermes/config.yaml"), "skills: {}\n"),
+    ] {
+        fs::write(path, bytes).unwrap();
+        let fresh = run();
+        assert_eq!(fresh["scan_performed"], true);
+        assert_ne!(fresh["snapshot_id"], current["snapshot_id"]);
+        assert_eq!(run()["scan_performed"], false);
+        current = fresh;
+    }
+    assert_eq!(cli(&temp, &["lifecycle", "exclude", "codex"])["ok"], true);
+    assert_eq!(run()["scan_performed"], true);
+    assert_eq!(run()["scan_performed"], false);
+    assert_eq!(
+        cli(&temp, &["lifecycle", "exclude", "codex", "--remove"])["ok"],
+        true
+    );
+    assert_eq!(run()["scan_performed"], true);
+}
+
+#[test]
+fn pinned_cli_and_mcp_refuse_the_same_drift_without_creating_a_snapshot() {
+    let temp = TempDir::new().unwrap();
+    skill(&temp, ".codex/skills/review", "review alpha");
+    let first = check(&temp);
+    let id = &first["snapshot_id"];
+    skill(&temp, ".codex/skills/new", "review new");
+    let pinned = cli(
+        &temp,
+        &["find", "--require-snapshot", id.as_str().unwrap(), "review"],
+    );
+    let mcp = mcp_find(&temp, Some(id));
+    assert_eq!(pinned["ok"], false);
+    assert_eq!(pinned["error"], mcp["error"]);
+    let db = rusqlite::Connection::open(temp.path().join("state/skillroster.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM scans", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn cached_check_and_two_mcp_clients_complete_while_a_reader_holds_the_lock() {
+    let temp = TempDir::new().unwrap();
+    skill(&temp, ".codex/skills/review", "review alpha");
+    fs::create_dir_all(temp.path().join("state/library")).unwrap();
+    let first = check(&temp);
+    let guard = fs::File::open(temp.path().join("state/write.lock")).unwrap();
+    fs2::FileExt::lock_shared(&guard).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for index in 0..3 {
+            let (tx, temp) = (tx.clone(), &temp);
+            scope.spawn(move || {
+                let result = if index == 0 {
+                    check(temp)
+                } else {
+                    mcp_find(temp, None)["result"].clone()
+                };
+                let _ = tx.send(result);
+            });
+        }
+        drop(tx);
+        let results = (0..3)
+            .map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)))
+            .collect::<Result<Vec<_>, _>>();
+        drop(guard);
+        eprintln!(
+            "two MCP readers and one CLI Check: {} ms",
+            started.elapsed().as_millis()
+        );
+        for result in results.expect("all three readers must finish under a shared guard") {
+            assert_eq!(result["snapshot_id"], first["snapshot_id"]);
+            assert_eq!(result["scan_performed"], false);
+        }
+    });
+}
+
+#[test]
+fn two_cold_mcp_clients_recheck_after_taking_the_writer_lock() {
+    let temp = TempDir::new().unwrap();
+    skill(&temp, ".codex/skills/review", "review alpha");
+    let (left, right) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| mcp_find(&temp, None));
+        (mcp_find(&temp, None), one.join().unwrap())
+    });
+    assert_eq!(left["ok"], true, "{left}");
+    assert_eq!(right["ok"], true, "{right}");
+    assert_eq!(
+        left["result"]["snapshot_id"],
+        right["result"]["snapshot_id"]
+    );
+    assert_ne!(
+        left["result"]["scan_performed"],
+        right["result"]["scan_performed"]
+    );
+}
+
+#[test]
+fn catalog_refresh_preserves_prior_observations_until_governance_samples_sessions() {
+    let temp = TempDir::new().unwrap();
+    skill(&temp, ".codex/skills/review", "review alpha");
+    let home = temp.path().join("home");
+    let session = home.join(".codex/sessions/test.jsonl");
+    fs::create_dir_all(session.parent().unwrap()).unwrap();
+    let reference = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":home.join(".codex/skills/review/SKILL.md")}]}});
+    fs::write(&session, format!("{reference}\n")).unwrap();
+    check(&temp);
+    let before = snapshot(&temp);
+    assert!(!before["usage"].as_array().unwrap().is_empty());
+
+    // New session evidence distinguishes reading the old sample from replaying it.
+    let mut file = fs::OpenOptions::new().append(true).open(&session).unwrap();
+    let block = b"{\"type\":\"unrelated\"}\n".repeat(8192);
+    for _ in 0..96 {
+        file.write_all(&block).unwrap();
+    }
+    writeln!(file, "{reference}").unwrap();
+    drop(file);
+    let second = home.join(".codex/skills/newcomer");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(
+        second.join("SKILL.md"),
+        "---\nname: newcomer\ndescription: newcomer task\n---\n",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let found = cli(&temp, &["find", "--refresh", "--limit", "1", "newcomer"]);
+    let elapsed = start.elapsed();
+    eprintln!(
+        "directory refresh with {} bytes of session logs: {} ms",
+        fs::metadata(&session).unwrap().len(),
+        elapsed.as_millis()
+    );
+    assert_eq!(found["result"]["matches"][0]["name"], "newcomer", "{found}");
+    assert_eq!(found["result"]["session_sampling_deferred"], true);
+    let catalog = snapshot(&temp);
+    assert_eq!(catalog["coverage"], json!([]));
+    assert_eq!(catalog["usage"], before["usage"]);
+    assert_eq!(check(&temp)["scan_performed"], true);
+    let full = snapshot(&temp);
+    assert!(!full["coverage"].as_array().unwrap().is_empty());
+    assert_ne!(full["session_sampling_deferred"], true);
+    assert_eq!(check(&temp)["scan_performed"], false);
+}
+
+#[test]
+#[ignore = "creates 100,001 empty files to exercise the production directory-entry limit"]
+fn over_budget_check_and_mcp_refuse_without_persisting_unusable_scans() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("home/.codex/skills");
+    fs::create_dir_all(&root).unwrap();
+    for index in 0..100_001 {
+        fs::File::create(root.join(index.to_string())).unwrap();
+    }
+    for envelope in [cli(&temp, &["check"]), mcp_find(&temp, None)] {
+        assert_eq!(
+            envelope["error"]["code"], "filesystem_freshness_budget_exceeded",
+            "{envelope}"
+        );
+    }
+    let db = rusqlite::Connection::open(temp.path().join("state/skillroster.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM scans", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

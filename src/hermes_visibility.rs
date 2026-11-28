@@ -342,8 +342,12 @@ impl VisibilitySnapshot {
     }
 }
 
+pub(crate) fn config_path(home: &Path) -> PathBuf {
+    home.join(".hermes/config.yaml")
+}
+
 pub(crate) fn observe(home: &Path, scan: &mut ScanResult) {
-    let config = home.join(".hermes/config.yaml");
+    let config = config_path(home);
     let read = read_settings(&config);
     let mut snapshot = VisibilitySnapshot {
         version: VERSION.into(),

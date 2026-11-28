@@ -135,6 +135,25 @@ pub struct ReportArgs {
     #[arg(long, conflicts_with_all = ["findings", "summary"])]
     pub finding: Option<String>,
 
+    /// Compare two verified placement entrypoints from the same Finding.
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["LEFT_PLACEMENT_ID", "RIGHT_PLACEMENT_ID"],
+        requires = "finding",
+        conflicts_with_all = ["findings", "full", "summary", "limit", "offset"]
+    )]
+    pub diff: Option<Vec<String>>,
+
+    /// Inspect a ranked routing overlap pair from the specified Report.
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["REPORT_ID", "RANK"],
+        conflicts_with_all = ["finding", "diff", "findings", "full", "summary", "limit", "offset"]
+    )]
+    pub routing_overlap: Option<Vec<String>>,
+
     /// List compact Finding summaries with pagination and optional filters.
     #[arg(long, conflicts_with_all = ["finding", "summary", "full"])]
     pub findings: bool,
@@ -224,6 +243,14 @@ pub struct FindArgs {
     #[arg(long)]
     pub load: bool,
 
+    /// Search this project's .agents/skills and .claude/skills for this Find only.
+    #[arg(long, value_name = "DIR")]
+    pub project: Option<PathBuf>,
+
+    /// Require the project overlay digest from the previous Find before selecting content.
+    #[arg(long, value_name = "DIGEST", requires = "project", value_parser = parse_project_digest)]
+    pub require_project_digest: Option<String>,
+
     /// Load one exact identity from an ambiguous Top-1 same-name group.
     #[arg(long, value_name = "SKILL_ID")]
     pub variant_skill_id: Option<String>,
@@ -232,12 +259,28 @@ pub struct FindArgs {
     #[arg(long, value_name = "PLACEMENT_ID", requires = "load")]
     pub variant_placement_id: Option<String>,
 
+    /// Refresh directory inventory when needed, without sampling session logs.
+    #[arg(long, conflicts_with = "require_snapshot")]
+    pub refresh: bool,
+
     /// Fail closed unless the latest Snapshot still matches this opaque ID.
     #[arg(long, value_name = "SCAN_ID")]
     pub require_snapshot: Option<String>,
 }
 
 pub const MAX_FIND_RESULTS: u16 = 100;
+
+pub(crate) fn parse_project_digest(value: &str) -> Result<String, String> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("project digest must be 64 lowercase hexadecimal characters".into())
+    }
+}
 
 fn parse_non_empty_task(value: &str) -> Result<String, String> {
     if value.is_empty() {
@@ -256,9 +299,18 @@ pub struct PlanArgs {
     #[arg(long, conflicts_with_all = ["show", "finding", "adopt_shared", "core_limit"])]
     pub stdin: bool,
 
-    /// Preview the complete Roster change for this current Finding.
+    /// Preview a change for this current Finding.
     #[arg(long, value_name = "FINDING_ID", conflicts_with_all = ["show", "adopt_shared"])]
     pub finding: Option<String>,
+
+    /// Keep this exact-duplicate source at its current path.
+    #[arg(
+        long,
+        value_name = "PLACEMENT_ID",
+        requires = "finding",
+        conflicts_with_all = ["core_limit", "adopt_shared", "show", "stdin"]
+    )]
+    pub keep_placement: Option<String>,
 
     /// Preview explicit adoption of the observed shared Skills.
     #[arg(long, conflicts_with_all = ["show", "finding"])]

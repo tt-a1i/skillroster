@@ -155,6 +155,22 @@ impl VisibilitySnapshot {
     }
 }
 
+pub(crate) fn settings_paths(home: &Path, root: &Path) -> Vec<PathBuf> {
+    let user_config_dir = home.join(".claude");
+    let mut paths = vec![user_config_dir.join("settings.json")];
+    // An explicitly supplied conventional project root also identifies
+    // its local configuration scope. Arbitrary roots never imply a project.
+    if root.file_name().is_some_and(|name| name == "skills") {
+        if let Some(parent) = root.parent().filter(|parent| {
+            parent.file_name().is_some_and(|name| name == ".claude") && *parent != user_config_dir
+        }) {
+            paths.push(parent.join("settings.json"));
+            paths.push(parent.join("settings.local.json"));
+        }
+    }
+    paths
+}
+
 pub(crate) fn observe(home: &Path, scan: &mut ScanResult) {
     let mut snapshot = VisibilitySnapshot {
         version: VERSION.into(),
@@ -171,22 +187,10 @@ pub(crate) fn observe(home: &Path, scan: &mut ScanResult) {
         })
         .map(|root| root.path.clone())
         .collect::<std::collections::BTreeSet<_>>();
-    let user_config_dir = home.join(".claude");
     let mut settings_by_root = BTreeMap::new();
     let mut parsed_files = BTreeMap::new();
     for root in roots {
-        let mut paths = vec![user_config_dir.join("settings.json")];
-        // An explicitly supplied conventional project root also identifies
-        // its local configuration scope. Arbitrary roots never imply a project.
-        if root.file_name().is_some_and(|name| name == "skills") {
-            if let Some(parent) = root.parent().filter(|parent| {
-                parent.file_name().is_some_and(|name| name == ".claude")
-                    && *parent != user_config_dir
-            }) {
-                paths.push(parent.join("settings.json"));
-                paths.push(parent.join("settings.local.json"));
-            }
-        }
+        let paths = settings_paths(home, &root);
         let mut overrides = BTreeMap::new();
         let mut policy_known = true;
         for path in paths {
