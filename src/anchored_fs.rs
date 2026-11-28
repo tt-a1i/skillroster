@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::copy_metadata::{CopyDestination, CopyMetadata};
 use crate::durable_fs::DirectorySync;
 use crate::package_fingerprint::{
-    MAX_SKILL_PACKAGE_DEPTH, PackageHashBuilder, ignored_package_entry_name,
+    MAX_SKILL_PACKAGE_DEPTH, PackageHashBuilder, PackageHashes, ignored_package_entry_name,
 };
 
 #[cfg(test)]
@@ -717,17 +717,71 @@ impl<'a> AnchoredFs<'a> {
                 "Skill package path is not a directory",
             ));
         }
-        let mut hashes = PackageHashBuilder::new();
-        Self::hash_package_relative(anchor, &relative, Path::new(""), 0, &mut hashes)?;
-        Ok(format!("package:sha256:{}", hashes.finish().digest))
+        let directory = Dir::from_std_file(open_readable_directory(&anchor.dir, &relative)?);
+        let mut budget = PackageReadBudget {
+            entries: usize::MAX,
+            bytes: u64::MAX,
+        };
+        let hashes = hash_skill_package(&directory, &mut budget)?;
+        Ok(format!("package:sha256:{}", hashes.digest))
     }
+}
 
-    fn hash_package_relative(
-        anchor: &Anchor,
-        directory: &Path,
+pub(crate) fn project_directory_entries(
+    path: &Path,
+    entries_remaining: &mut usize,
+) -> io::Result<Vec<(OsString, cap_std::fs::FileType)>> {
+    let directory = open_project_directory(path)?;
+    let mut entries = Vec::new();
+    for entry in directory.entries()? {
+        take_project_entry(entries_remaining)?;
+        let entry = entry?;
+        entries.push((entry.file_name(), entry.file_type()?));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+pub(crate) fn read_project_skill_package(
+    path: &Path,
+    budget: &mut PackageReadBudget,
+) -> io::Result<PackageHashes> {
+    hash_skill_package(&open_project_directory(path)?, budget)
+}
+
+fn open_project_directory(path: &Path) -> io::Result<Dir> {
+    let directory = open_directory_handle_bound(path)?;
+    Ok(Dir::from_std_file(open_readable_directory(
+        &directory,
+        Path::new("."),
+    )?))
+}
+
+pub(crate) struct PackageReadBudget {
+    pub(crate) entries: usize,
+    pub(crate) bytes: u64,
+}
+
+fn take_project_entry(entries_remaining: &mut usize) -> io::Result<()> {
+    *entries_remaining = entries_remaining.checked_sub(1).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "project Skill entry limit reached",
+        )
+    })?;
+    Ok(())
+}
+
+fn hash_skill_package(
+    directory: &Dir,
+    budget: &mut PackageReadBudget,
+) -> io::Result<PackageHashes> {
+    fn hash_relative(
+        directory: &Dir,
         package_relative: &Path,
         depth: usize,
         hashes: &mut PackageHashBuilder,
+        budget: &mut PackageReadBudget,
     ) -> io::Result<()> {
         if depth > MAX_SKILL_PACKAGE_DEPTH {
             return Err(io::Error::new(
@@ -735,17 +789,17 @@ impl<'a> AnchoredFs<'a> {
                 format!("Skill package fingerprint exceeds depth {MAX_SKILL_PACKAGE_DEPTH}"),
             ));
         }
-        let mut entries = anchor
-            .dir
-            .read_dir(directory)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut entries = Vec::new();
+        for entry in directory.entries()? {
+            take_project_entry(&mut budget.entries)?;
+            entries.push(entry?.file_name());
+        }
         entries.sort();
         for name in entries {
             if ignored_package_entry_name(&name) {
                 continue;
             }
-            let child = directory.join(&name);
+            let child = Path::new(&name);
             let relative_child = package_relative.join(&name);
             let relative_text = relative_child.to_str().ok_or_else(|| {
                 io::Error::new(
@@ -753,11 +807,12 @@ impl<'a> AnchoredFs<'a> {
                     "non-Unicode path cannot participate in stable identity",
                 )
             })?;
-            let metadata = anchor.dir.symlink_metadata(&child)?;
+            let metadata = directory.symlink_metadata(child)?;
             if metadata.is_dir() {
-                Self::hash_package_relative(anchor, &child, &relative_child, depth + 1, hashes)?;
+                let child = Dir::from_std_file(open_readable_directory(directory, child)?);
+                hash_relative(&child, &relative_child, depth + 1, hashes, budget)?;
             } else if metadata.is_symlink() {
-                let target = anchor.dir.read_link_contents(&child)?;
+                let target = directory.read_link_contents(child)?;
                 let target = target.to_str().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -766,12 +821,36 @@ impl<'a> AnchoredFs<'a> {
                 })?;
                 hashes.add_symlink(relative_text, target);
             } else if metadata.is_file() {
+                let mut options = OpenOptions::new();
+                options
+                    .read(true)
+                    ._cap_fs_ext_follow(cap_primitives::fs::FollowSymlinks::No);
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::OpenOptionsExt as _;
+                    options.custom_flags(libc::O_NONBLOCK);
+                }
+                let file = directory.open_with(child, &options)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Skill package file changed type",
+                    ));
+                }
                 let mut bytes = Vec::new();
-                anchor
-                    .dir
-                    .open(&child)?
-                    .take(hashes.remaining_bytes().saturating_add(1))
-                    .read_to_end(&mut bytes)?;
+                let remaining = hashes.remaining_bytes().min(budget.bytes);
+                let read = file
+                    .take(remaining.saturating_add(1))
+                    .read_to_end(&mut bytes);
+                let over_budget = bytes.len() as u64 > budget.bytes;
+                budget.bytes = budget.bytes.saturating_sub(bytes.len() as u64);
+                if over_budget {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "project Skill byte limit reached",
+                    ));
+                }
+                read?;
                 hashes.add_regular_file(relative_text, &bytes)?;
             } else {
                 return Err(io::Error::new(
@@ -783,6 +862,12 @@ impl<'a> AnchoredFs<'a> {
         Ok(())
     }
 
+    let mut hashes = PackageHashBuilder::new();
+    hash_relative(directory, Path::new(""), 0, &mut hashes, budget)?;
+    Ok(hashes.finish())
+}
+
+impl AnchoredFs<'_> {
     fn fingerprint_relative(anchor: &Anchor, relative: &Path) -> io::Result<String> {
         let metadata = anchor.dir.symlink_metadata(relative)?;
         if metadata.is_symlink() {

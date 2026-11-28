@@ -69,6 +69,27 @@ impl std::fmt::Display for FindSnapshotChanged {
 impl std::error::Error for FindSnapshotChanged {}
 
 #[derive(Debug)]
+pub(super) struct ProjectFindBlocked {
+    pub(super) code: &'static str,
+    pub(super) project: Value,
+    pub(super) expected_digest: Option<String>,
+    pub(super) retry_argv: Vec<String>,
+}
+
+impl std::fmt::Display for ProjectFindBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self.code {
+            "find_project_digest_changed" => "Project Skill overlay changed since the previous Find",
+            "find_project_digest_required" => "A project-scoped variant selection requires the previous Find's project overlay digest",
+            "find_project_snapshot_required" => "A project-scoped variant selection requires the previous Find's user Snapshot ID",
+            _ => "Project Skill discovery was incomplete",
+        })
+    }
+}
+
+impl std::error::Error for ProjectFindBlocked {}
+
+#[derive(Debug)]
 pub(super) struct SkillLoadBlocked {
     pub(super) reason: &'static str,
     pub(super) skill_id: String,
@@ -423,6 +444,43 @@ pub fn error_json_with_context(
             },
         );
         envelope.suggested_actions = vec![source_root_snapshot_rescan_action()];
+        action_context.apply(&mut envelope.suggested_actions);
+        return serde_json::to_string(&envelope)
+            .unwrap_or_else(|_| r#"{"schema_version":1,"ok":false}"#.into());
+    }
+    if let Some(blocked) = error.downcast_ref::<ProjectFindBlocked>() {
+        let mut envelope = JsonEnvelope::<Value>::failure(
+            command,
+            ApiError {
+                code: blocked.code.into(),
+                message: blocked.to_string(),
+                retryable: true,
+                relevant_ids: Vec::new(),
+                paths: blocked.project["root"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+                details: Some(json!({
+                    "project_overlay": blocked.project,
+                    "expected_digest": blocked.expected_digest,
+                    "actual_digest": blocked.project["digest"],
+                    "next_action": "inspect_project_overlay",
+                    "files_changed": false,
+                })),
+            },
+        );
+        envelope.suggested_actions = vec![action(
+            "inspect_project_overlay",
+            &blocked
+                .retry_argv
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            false,
+            false,
+            blocked.code,
+        )];
         action_context.apply(&mut envelope.suggested_actions);
         return serde_json::to_string(&envelope)
             .unwrap_or_else(|_| r#"{"schema_version":1,"ok":false}"#.into());

@@ -67,6 +67,7 @@ fn declared_content_choice_with_observations(
                 "owned_by_agent": placement.owned_by_agent,
                 "agent": placement.agent.map(AgentKind::id),
                 "provider": placement.provider,
+                "provenance": project_find::placement_provenance(placement),
                 "read_state": placement_read_state_with_observations(scan, state_dir, placement, observations),
             })
         }).collect::<Vec<_>>();
@@ -108,6 +109,17 @@ pub(super) fn placement_read_state_with_observations(
     placement: &scan::SkillPlacement,
     observations: &mut FindReadObservations,
 ) -> &'static str {
+    if project_find::is_project(placement) {
+        return if scan
+            .entrypoint_bytes
+            .get(&placement.id)
+            .is_some_and(|bytes| bytes.metadata_bytes > MAX_AGENT_LOADED_SKILL_BYTES)
+        {
+            "entrypoint_exceeds_content_limit"
+        } else {
+            "available"
+        };
+    }
     if placement
         .mutation_scope
         .is_none_or(|s| s == scan::MutationScope::UntrustedExternal)
@@ -385,7 +397,11 @@ pub(super) fn bind_content_choices(
             .cloned()
             .unwrap_or(Value::Null);
         let mut inspect = None;
-        if choice["content_selection_required"] == true {
+        if choice["content_selection_required"] == true
+            && !scan.placements.iter().any(|placement| {
+                placement.skill_id == matched.skill_id && project_find::is_project(placement)
+            })
+        {
             let expected_ids = scan
                 .placements
                 .iter()

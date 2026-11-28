@@ -492,6 +492,7 @@ pub struct VariantFindingReference {
 #[serde(rename_all = "snake_case")]
 pub enum VariantFindingState {
     Available,
+    ProjectOverlay,
     IncompletePackage,
     SourceConfirmationRequired,
     RescanRequired,
@@ -503,6 +504,7 @@ pub enum VariantFindingState {
 #[serde(rename_all = "snake_case")]
 pub enum VariantFindingReason {
     SameSnapshotVariantSetMatched,
+    ProjectOverlayVariants,
     IncompleteVariantFingerprints,
     UntrustedVariantsRequireSourceConfirmation,
     RoutableVariantDriftDetected,

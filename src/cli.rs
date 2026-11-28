@@ -224,6 +224,14 @@ pub struct FindArgs {
     #[arg(long)]
     pub load: bool,
 
+    /// Search this project's .agents/skills and .claude/skills for this Find only.
+    #[arg(long, value_name = "DIR")]
+    pub project: Option<PathBuf>,
+
+    /// Require the project overlay digest from the previous Find before selecting content.
+    #[arg(long, value_name = "DIGEST", requires = "project", value_parser = parse_project_digest)]
+    pub require_project_digest: Option<String>,
+
     /// Load one exact identity from an ambiguous Top-1 same-name group.
     #[arg(long, value_name = "SKILL_ID")]
     pub variant_skill_id: Option<String>,
@@ -242,6 +250,18 @@ pub struct FindArgs {
 }
 
 pub const MAX_FIND_RESULTS: u16 = 100;
+
+pub(crate) fn parse_project_digest(value: &str) -> Result<String, String> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("project digest must be 64 lowercase hexadecimal characters".into())
+    }
+}
 
 fn parse_non_empty_task(value: &str) -> Result<String, String> {
     if value.is_empty() {

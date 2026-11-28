@@ -1213,6 +1213,33 @@ fn metadata_footprint(value: &Value, lines: &mut Vec<String>, width: usize) {
 }
 
 fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
+    fn origin_labels(value: &Value) -> String {
+        value["provenance"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|origin| {
+                let scope = origin["scope"].as_str()?;
+                Some(match origin["agent"].as_str() {
+                    Some(agent) => format!("{scope} · {agent}"),
+                    None => scope.into(),
+                })
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    if let Some(root) = value
+        .pointer("/project_overlay/root")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!(
+            "  Project {}",
+            middle_truncate(root, width.saturating_sub(10))
+        ));
+    }
     if let Some(items) = value.get("matches").and_then(Value::as_array) {
         for (index, item) in items.iter().enumerate() {
             let path = item
@@ -1289,6 +1316,7 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                                 Some("inspect incomplete package inventory".into())
                             }
                             Some("report_required") => Some("current Report required".into()),
+                            Some("project_overlay") => Some("choose an exact variant".into()),
                             _ => None,
                         }
                     })
@@ -1323,6 +1351,7 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                                 .join(", ")
                         })
                         .filter(|providers| !providers.is_empty());
+                    let origins = origin_labels(variant);
                     let label = if let Some(providers) = providers {
                         let management = if variant
                             .get("governable")
@@ -1333,7 +1362,13 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                         } else {
                             "read-only"
                         };
-                        format!("plugin {providers} · {management}")
+                        if origins.is_empty() {
+                            format!("plugin {providers} · {management}")
+                        } else {
+                            format!("{origins} · plugin {providers} · {management}")
+                        }
+                    } else if !origins.is_empty() {
+                        format!("{origins} · roster {}", text(variant, "roster_state"))
                     } else {
                         let agents = variant
                             .get("agents")
@@ -1365,6 +1400,13 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                     ));
                 }
             } else {
+                let origins = origin_labels(item);
+                if !origins.is_empty() {
+                    lines.push(format!(
+                        "     {}",
+                        middle_truncate(&origins, width.saturating_sub(5))
+                    ));
+                }
                 lines.push(format!(
                     "     {}",
                     middle_truncate(path, width.saturating_sub(5))
@@ -1400,6 +1442,7 @@ fn find(value: &Value, lines: &mut Vec<String>, width: usize) {
                 "Inspect incomplete package inventory; rescan alone is not sufficient"
             }
             Some("report_required") => "Materialize the current Report before choosing a variant",
+            Some("project_overlay") => "Compare provenance and choose the intended variant",
             Some("available") => "Inspect the linked Finding before loading an exact variant",
             Some("finding_unavailable") => {
                 "Inspect current layout Findings before choosing a variant"

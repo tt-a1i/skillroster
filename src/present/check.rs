@@ -74,6 +74,7 @@ pub(super) fn render(value: &Value, lines: &mut Vec<String>, width: usize) {
             width,
         );
         lines.push("Not included; choose --root AGENT=PATH to inspect.".into());
+        lines.push("Task search: skillroster find --project . -- <task>".into());
     }
     lines.push("Scope: local files; session catalog unobserved.".into());
     lines.push("Missing usage is unknown, not unused.".into());

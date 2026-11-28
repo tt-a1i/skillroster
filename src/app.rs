@@ -44,11 +44,14 @@ mod inspection;
 use human_review::{human_plan_preview, human_undo_preview, require_human_confirmation};
 mod interactive;
 mod library_visibility;
+mod project_find;
 mod roster_guidance;
 mod shared_adoption;
 mod usage_storage;
+mod verified_load;
 use roster_guidance::{finding_roster_planning, finding_roster_planning_decision};
 use usage_storage::restore_inferred_exposure_ids;
+use verified_load::verified_skill_placement_load;
 
 use inspection::{cached_report, scan_command};
 
@@ -5120,7 +5123,9 @@ fn current_readable_skill_paths_with_observations(
     candidates.extend(
         scan.placements
             .iter()
-            .filter(|placement| placement.skill_id == skill_id)
+            .filter(|placement| {
+                placement.skill_id == skill_id && !project_find::is_project(placement)
+            })
             .map(|placement| placement.entrypoint.clone()),
     );
     if let Some(directory_name) = directory_name {
@@ -5151,7 +5156,7 @@ fn current_readable_skill_paths_with_observations(
     for placement in scan
         .placements
         .iter()
-        .filter(|placement| placement.skill_id == skill_id)
+        .filter(|placement| placement.skill_id == skill_id && !project_find::is_project(placement))
     {
         known_fingerprints.insert(placement.content_digest.as_str());
         if let Ok(resolved) = std::fs::canonicalize(&placement.entrypoint) {
@@ -5162,7 +5167,12 @@ fn current_readable_skill_paths_with_observations(
         }
     }
 
-    let mut paths = Vec::new();
+    let mut paths = scan
+        .placements
+        .iter()
+        .filter(|placement| placement.skill_id == skill_id && project_find::is_project(placement))
+        .map(|placement| placement.entrypoint.display().to_string())
+        .collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::new();
     for path in candidates {
         if !seen.insert(path.clone()) || !path.exists() {
@@ -5385,316 +5395,6 @@ struct CurrentSkillPaths {
     paths: Vec<String>,
     drifted: bool,
     source_confirmation_required: bool,
-}
-
-fn verified_skill_placement_load(
-    scan_id: &ScanId,
-    scan: &ScanResult,
-    state_dir: &Path,
-    matched: &crate::query::FindMatch,
-    ambiguity_retry_argv: Option<Vec<String>>,
-    selected_placement_id: Option<&str>,
-) -> Result<Value> {
-    let blocked = |reason, path, expected_digest, actual_digest| SkillLoadBlocked {
-        reason,
-        skill_id: matched.skill_id.clone(),
-        skill_name: matched.name.clone(),
-        path,
-        roster_state: matched.roster_state.clone(),
-        mutation_scopes: matched
-            .mutation_scopes
-            .iter()
-            .map(|scope| scope.id().to_owned())
-            .collect(),
-        expected_digest,
-        actual_digest,
-        retry_argv: ambiguity_retry_argv.clone(),
-        retrieval: None,
-    };
-
-    if matched.variant_count != 1 {
-        return Err(blocked("same_name_variants_ambiguous", None, None, None).into());
-    }
-    if matched.roster_state == "archived" {
-        return Err(blocked("archived_skill_not_routable", None, None, None).into());
-    }
-
-    let mut placements = scan
-        .placements
-        .iter()
-        .filter(|placement| placement.skill_id == matched.skill_id)
-        .filter(|placement| selected_placement_id.is_none_or(|id| placement.id == id))
-        .collect::<Vec<_>>();
-    // Identity ranking is already complete; prefer the Agent's active surface
-    // over inventory-only exact copies before applying the existing safety gates.
-    placements.sort_by(|left, right| {
-        (!left.default_exposed, &left.entrypoint).cmp(&(!right.default_exposed, &right.entrypoint))
-    });
-    if placements.is_empty() {
-        return Err(blocked("placement_missing_from_snapshot", None, None, None).into());
-    }
-    if placements.iter().all(|placement| {
-        placement
-            .mutation_scope
-            .is_none_or(|scope| scope == scan::MutationScope::UntrustedExternal)
-    }) {
-        return Err(blocked("untrusted_external_source", None, None, None).into());
-    }
-    if placements.iter().all(|placement| {
-        placement.fingerprint_completeness != scan::FingerprintCompleteness::Complete
-    }) {
-        return Err(blocked("package_fingerprint_incomplete", None, None, None).into());
-    }
-    if placements
-        .iter()
-        .filter(|placement| {
-            placement
-                .mutation_scope
-                .is_some_and(|scope| scope != scan::MutationScope::UntrustedExternal)
-                && placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete
-        })
-        .all(|placement| placement.entrypoint_digest.is_none())
-    {
-        return Err(blocked("legacy_snapshot_requires_rescan", None, None, None).into());
-    }
-
-    // Retry only frozen exact package copies. Each attempt runs the full fresh
-    // verifier below; neither a shared declared ID nor routing equivalence can
-    // substitute for matching package bytes. An explicit placement never retries.
-    if selected_placement_id.is_none() {
-        let eligible = placements
-            .iter()
-            .copied()
-            .filter(|placement| {
-                placement
-                    .mutation_scope
-                    .is_some_and(|scope| scope != scan::MutationScope::UntrustedExternal)
-                    && placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete
-                    && placement.entrypoint_digest.is_some()
-            })
-            .collect::<Vec<_>>();
-        if let Some(preferred) = eligible.first() {
-            let mut first_error = None;
-            for placement in eligible.iter().filter(|placement| {
-                placement.content_digest == preferred.content_digest
-                    && placement.content_identity_digest == preferred.content_identity_digest
-                    && placement.entrypoint_digest == preferred.entrypoint_digest
-            }) {
-                match verified_skill_placement_load(
-                    scan_id,
-                    scan,
-                    state_dir,
-                    matched,
-                    ambiguity_retry_argv.clone(),
-                    Some(&placement.id),
-                ) {
-                    Ok(loaded) => return Ok(loaded),
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                    }
-                }
-            }
-            if let Some(error) = first_error {
-                return Err(error);
-            }
-        }
-    }
-
-    let placement = placements
-        .into_iter()
-        .find(|placement| {
-            placement
-                .mutation_scope
-                .is_some_and(|scope| scope != scan::MutationScope::UntrustedExternal)
-                && placement.fingerprint_completeness == scan::FingerprintCompleteness::Complete
-                && placement.entrypoint_digest.is_some()
-        })
-        .ok_or_else(|| blocked("eligible_placement_missing", None, None, None))?;
-    let observed = scan
-        .observed_skill_for_placement(placement)
-        .filter(|_| placement.content_identity_digest.is_some())
-        .ok_or_else(|| {
-            blocked(
-                "placement_routing_identity_missing",
-                Some(placement.entrypoint.clone()),
-                None,
-                None,
-            )
-        })?;
-    let path = placement.entrypoint.clone();
-    let expected_entrypoint_digest = placement.entrypoint_digest.clone().ok_or_else(|| {
-        blocked(
-            "legacy_snapshot_requires_rescan",
-            Some(path.clone()),
-            None,
-            None,
-        )
-    })?;
-    let before = std::fs::canonicalize(&path).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    let mut allowed_roots = scan
-        .roots
-        .iter()
-        .filter(|root| root.kind == RootKind::Skills && root.status == scan::RootStatus::Included)
-        .filter_map(|root| std::fs::canonicalize(&root.path).ok())
-        .collect::<Vec<_>>();
-    if let Ok(library) = std::fs::canonicalize(state_dir.join("library")) {
-        allowed_roots.push(library);
-    }
-    if !before.is_file() || !allowed_roots.iter().any(|root| before.starts_with(root)) {
-        return Err(blocked(
-            "entrypoint_escapes_approved_roots",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest),
-            None,
-        )
-        .into());
-    }
-    placement
-        .validated_physical_directory()
-        .map_err(|_| blocked("physical_source_drift", Some(path.clone()), None, None))?;
-    if before.parent() != placement.physical_directory.as_deref() {
-        return Err(blocked("physical_source_drift", Some(path.clone()), None, None).into());
-    }
-    let metadata = std::fs::metadata(&before).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    if metadata.len() > MAX_AGENT_LOADED_SKILL_BYTES {
-        return Err(blocked(
-            "entrypoint_exceeds_content_limit",
-            Some(path),
-            Some(expected_entrypoint_digest),
-            None,
-        )
-        .into());
-    }
-    let bytes = std::fs::read(&before).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AGENT_LOADED_SKILL_BYTES {
-        return Err(blocked(
-            "entrypoint_exceeds_content_limit",
-            Some(path),
-            Some(expected_entrypoint_digest),
-            None,
-        )
-        .into());
-    }
-    let actual_entrypoint_digest = content_digest(&bytes);
-    if actual_entrypoint_digest != expected_entrypoint_digest {
-        return Err(blocked(
-            "entrypoint_content_drift",
-            Some(path),
-            Some(expected_entrypoint_digest),
-            Some(actual_entrypoint_digest),
-        )
-        .into());
-    }
-    let content = String::from_utf8(bytes).map_err(|_| {
-        blocked(
-            "entrypoint_not_utf8",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            Some(actual_entrypoint_digest.clone()),
-        )
-    })?;
-    let (actual_id, actual_package_digest) =
-        scan::inspect_skill_identity(&before).map_err(|_| {
-            blocked(
-                "package_identity_unreadable",
-                Some(path.clone()),
-                Some(placement.content_digest.clone()),
-                None,
-            )
-        })?;
-    let after = std::fs::canonicalize(&path).map_err(|_| {
-        blocked(
-            "entrypoint_unreadable",
-            Some(path.clone()),
-            Some(expected_entrypoint_digest.clone()),
-            None,
-        )
-    })?;
-    if before != after
-        || actual_id != matched.skill_id
-        || actual_package_digest != placement.content_digest
-    {
-        return Err(blocked(
-            "package_identity_drift",
-            Some(path),
-            Some(placement.content_digest.clone()),
-            Some(actual_package_digest),
-        )
-        .into());
-    }
-
-    let read_authority = match placement.mutation_scope {
-        Some(scan::MutationScope::Mutable) => "agent_or_managed_root",
-        Some(scan::MutationScope::ProviderReadOnly) => "provider_read_only",
-        Some(scan::MutationScope::SharedReadOnly) => "shared_agent_root_read_only",
-        Some(scan::MutationScope::DurableReadOnly) => "confirmed_durable_read_only",
-        Some(scan::MutationScope::UntrustedExternal) | None => unreachable!("filtered above"),
-    };
-    let mut loaded = json!({
-        "selection": {
-            "rank": matched.rank,
-            "skill_id": matched.skill_id,
-            "name": observed.name,
-            "placement_id": placement.id,
-            "content_identity_digest": placement.content_identity_digest,
-            "snapshot_id": scan_id,
-            "ranking_evidence": crate::query::routing_relevance_evidence(matched),
-            "ranking_evidence_scope": "loaded_identity",
-            "evidence_quality": matched.evidence_quality,
-            "evidence_quality_scope": matched.evidence_quality_scope,
-        },
-        "content": {
-            "path": placement.entrypoint,
-            "media_type": "text/markdown; charset=utf-8",
-            "byte_length": content.len(),
-            "sha256": actual_entrypoint_digest,
-            "complete": true,
-            "text": content,
-        },
-        "governance": {
-            "roster_state": matched.roster_state,
-            "read_authority": read_authority,
-            "content_endorsed": false,
-            "owned_by_agent": placement.owned_by_agent,
-            "mutation_scope": placement.mutation_scope,
-            "governable": placement.is_mutable(),
-            "provider": placement.provider,
-        },
-        "verification": {
-            "identity_matches_snapshot": true,
-            "entrypoint_digest_matches_snapshot": true,
-            "package_fingerprint_matches_snapshot": true,
-            "package_fingerprint_complete": true,
-            "package_fingerprint": actual_package_digest,
-            "content_limit_bytes": MAX_AGENT_LOADED_SKILL_BYTES,
-        },
-        "task_success": "not_evaluated",
-    });
-    if let Some(prior) = &matched.local_usage_prior {
-        loaded["selection"]["local_usage_prior"] = json!(prior);
-    }
-    Ok(loaded)
 }
 
 fn plan_command(

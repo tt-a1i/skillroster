@@ -10,6 +10,10 @@ pub(super) fn read_command(
     sources: &[PathBuf],
     find: Option<&crate::cli::FindArgs>,
 ) -> Result<Output> {
+    let project = find
+        .and_then(|args| args.project.as_deref())
+        .map(project_find::ProjectOverlay::observe)
+        .transpose()?;
     let database = state_dir.join("skillroster.db");
     for exclusive in [false, true] {
         let _guard = change::StateLock::for_inspection(state_dir, exclusive)?;
@@ -22,8 +26,12 @@ pub(super) fn read_command(
         let automatic = find.is_none_or(|args| args.refresh);
         if let Some(args) = find {
             if let Some((id, _)) = &latest {
-                require_find_id(args, id)?;
-            } else if !automatic {
+                require_find_id(args, id, project.as_ref())?;
+            }
+            if let Some(project) = &project {
+                validate_project_find_request(args, latest.as_ref().map(|(id, _)| id), project)?;
+            }
+            if latest.is_none() && !automatic {
                 bail!("no completed Snapshot; run skillroster scan first");
             }
         }
@@ -80,7 +88,8 @@ pub(super) fn read_command(
         };
         if let Some(args) = find {
             let deferred = snapshot.session_sampling_deferred;
-            let (mut result, actions) = find_command(&store, state_dir, args, id, snapshot)?;
+            let (mut result, actions) =
+                find_command(&store, state_dir, args, id, snapshot, project.as_ref())?;
             result["scan_performed"] = json!(scanned);
             result["session_sampling_deferred"] = json!(deferred);
             return command_output(action_context, state_dir, "find", result, warnings, actions);
@@ -453,7 +462,7 @@ fn project_local_skill_roots(
             roots.push(json!({
                 "agent": agent, "path": path, "included_in_snapshot": false,
                 "contents_read": false, "explicit_selection_required": true,
-                "note": "Project Skill directory observed only. Choose --root explicitly to include it as an Agent placement root; linked source contents require separate read approval.",
+                "note": "Use find --project . for project task search. Choose --root explicitly to include this directory in inventory; linked source contents require separate read approval.",
                 "argv": ["skillroster", "--root", format!("{agent}={}", path.display()), "check", "--json"]
             }));
         }

@@ -239,6 +239,7 @@ pub enum MutationScope {
     ProviderReadOnly,
     SharedReadOnly,
     DurableReadOnly,
+    ProjectReadOnly,
     UntrustedExternal,
 }
 
@@ -249,6 +250,7 @@ impl MutationScope {
             Self::ProviderReadOnly => "provider_read_only",
             Self::SharedReadOnly => "shared_read_only",
             Self::DurableReadOnly => "durable_read_only",
+            Self::ProjectReadOnly => "project_read_only",
             Self::UntrustedExternal => "untrusted_external",
         }
     }
@@ -2764,7 +2766,7 @@ fn unquote(value: &str) -> String {
     value.trim().trim_matches(['\'', '"']).trim().to_string()
 }
 
-fn summarize_markdown(markdown: &str, limit: usize) -> String {
+pub(crate) fn summarize_markdown(markdown: &str, limit: usize) -> String {
     let mut lines = markdown.lines();
     let body = if lines.next() == Some("---") {
         let mut closed = false;
@@ -2825,6 +2827,12 @@ fn declared_skill_identity_basis(metadata: &SkillMetadata) -> Option<String> {
             _ => return None,
         },
     )
+}
+
+pub(crate) fn complete_skill_id(metadata: &SkillMetadata, content_identity_digest: &str) -> String {
+    let identity_basis = declared_skill_identity_basis(metadata)
+        .unwrap_or_else(|| format!("content:{content_identity_digest}"));
+    format!("skill_{}", stable_digest(identity_basis.as_bytes()))
 }
 
 #[derive(Debug)]
@@ -4138,7 +4146,7 @@ pub fn skill_search_text(skill: &ScannedSkill) -> String {
     parts.join(" ")
 }
 
-fn normalize_search_text(markdown: &str) -> String {
+pub(crate) fn normalize_search_text(markdown: &str) -> String {
     markdown.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -4158,10 +4166,8 @@ pub(crate) fn inspect_skill_identity(entrypoint: &Path) -> io::Result<(String, S
         ));
     }
     let digest = fingerprint.digest;
-    let identity_basis = declared_skill_identity_basis(&metadata)
-        .unwrap_or_else(|| format!("content:{}", fingerprint.content_identity_digest));
     Ok((
-        format!("skill_{}", stable_digest(identity_basis.as_bytes())),
+        complete_skill_id(&metadata, &fingerprint.content_identity_digest),
         digest,
     ))
 }

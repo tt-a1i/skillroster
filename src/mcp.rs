@@ -114,7 +114,7 @@ fn dispatch(cli: &Cli, request: Value, initialized: &mut bool, ready: &mut bool)
                 "protocolVersion":version,
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"skillroster", "version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Local read-only Skill search and diagnostics. inspect_skills exposes planning.request_template on supported Findings; use CLI plan --stdin with schema_version:1, or plan --finding FINDING_ID [--core-limit N]. Shared adoption uses its separate template or plan --adopt-shared. Review the immutable Plan and obtain user confirmation before CLI apply PLAN_ID --json; never use init from an Agent. Failed load candidates remain in error.details.retrieval.matches; refine capability hints or choose a verified variant without treating ranking as authorization. No MCP tool mutates Agent files."
+                "instructions":"Local read-only Skill search and diagnostics. Pass project_root to find_skill for a call-scoped project search. For an explicit selection repeat project_root, require_snapshot, and require_project_digest from inspection. inspect_skills includes changes_since_previous with its comparison state and exposes planning.request_template on supported Findings; use CLI plan --stdin with schema_version:1, or plan --finding FINDING_ID [--core-limit N]. Shared adoption uses its separate template or plan --adopt-shared. Review the immutable Plan and obtain user confirmation before CLI apply PLAN_ID --json; never use init from an Agent. Failed load candidates remain in error.details.retrieval.matches; refine capability hints or choose a verified variant without treating ranking as authorization. No MCP tool mutates Agent files."
             })
         }
         "ping" => json!({}),
@@ -148,7 +148,7 @@ fn tools() -> Value {
     json!([
         {
             "name":"find_skill",
-            "description":"Search local Skills for the verbatim task. Use specific capability hints for cross-language retrieval; load=true returns complete SKILL.md only after path and fingerprint verification. Resolve ambiguity explicitly; retrieval is not authorization or proof of task success. Creates a read-only local Snapshot when needed.",
+            "description":"Search local Skills for the verbatim task. Pass project_root to also search that project's .agents/skills and .claude/skills for this call. Use provenance and explicitly select an ambiguous variant. A project-scoped selection repeats project_root and require_project_digest from the inspection result. load=true returns complete SKILL.md only after path and fingerprint verification. Use specific capability hints for cross-language retrieval. Creates a read-only local Snapshot when needed.",
             "inputSchema":{
                 "type":"object", "additionalProperties":false, "required":["task"],
                 "properties":{
@@ -158,13 +158,16 @@ fn tools() -> Value {
                     "limit":{"type":"integer", "minimum":1, "maximum":100, "default":10},
                     "variant_skill_id":{"type":"string"},
                     "variant_placement_id":{"type":"string"},
-                    "require_snapshot":{"type":"string"}
-                }
+                    "require_snapshot":{"type":"string"},
+                    "project_root":{"type":"string", "minLength":1, "description":"Explicit project directory, resolved relative to the server working directory when needed."},
+                    "require_project_digest":{"type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Digest from project_overlay.digest. Required together with require_snapshot for a project-scoped explicit variant selection."}
+                },
+                "dependentRequired":{"require_project_digest":["project_root"]}
             }, "annotations":annotations
         },
         {
             "name":"inspect_skills",
-            "description":"Read-only local Inventory, default-exposed metadata bytes and up to three review Findings. Refreshes missing or invalidated/configuration-drifted Snapshots. Counts describe observed local files, not runtime tokens or Skill usefulness.",
+            "description":"Read-only local inventory, default-exposed metadata bytes, changes since the previous comparable Snapshot and up to three review Findings. Refreshes missing or invalidated/configuration-drifted Snapshots. Counts describe observed local files, not runtime tokens or Skill usefulness.",
             "inputSchema":{"type":"object", "properties":{}, "additionalProperties":false},
             "annotations":annotations
         }
@@ -199,6 +202,8 @@ struct FindInput {
     variant_skill_id: Option<String>,
     variant_placement_id: Option<String>,
     require_snapshot: Option<String>,
+    project_root: Option<std::path::PathBuf>,
+    require_project_digest: Option<String>,
 }
 
 fn call_tool(cli: &Cli, params: Value) -> std::result::Result<Value, String> {
@@ -215,6 +220,19 @@ fn call_tool(cli: &Cli, params: Value) -> std::result::Result<Value, String> {
         "find_skill" => {
             let input: FindInput =
                 serde_json::from_value(call.arguments).map_err(|e| e.to_string())?;
+            if let Some(digest) = input.require_project_digest.as_deref() {
+                crate::cli::parse_project_digest(digest)?;
+                if input.project_root.is_none() {
+                    return Err("require_project_digest requires project_root".into());
+                }
+            }
+            if input
+                .project_root
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().is_empty())
+            {
+                return Err("project_root must be nonempty".into());
+            }
             if input.task.trim().is_empty()
                 || !(1..=MAX_FIND_RESULTS).contains(&input.limit)
                 || (!input.load
@@ -231,6 +249,8 @@ fn call_tool(cli: &Cli, params: Value) -> std::result::Result<Value, String> {
                 variant_placement_id: input.variant_placement_id,
                 refresh: input.require_snapshot.is_none(),
                 require_snapshot: input.require_snapshot,
+                project: input.project_root,
+                require_project_digest: input.require_project_digest,
             })
         }
         _ => return Err("Unknown tool; available tools: find_skill, inspect_skills".into()),
